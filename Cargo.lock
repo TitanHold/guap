@@ -1293,6 +1293,7 @@ dependencies = [
  "guap-table",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1437,7 +1438,6 @@ name = "guap-win32"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arboard",
  "embed-resource",
  "guap-catalog",
  "guap-gui-win32",
@@ -1448,8 +1448,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "windows",
- "winsafe",
 ]
 
 [[package]]

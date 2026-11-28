@@ -7,8 +7,11 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use chrono::{DateTime, Utc};
 use guap_catalog::{SuiteCatalog, ToolExecMode};
@@ -186,8 +189,12 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "backup_readiness",
                 title: "Robocopy Backup Engine Readiness",
                 suite_hint: "robocopy2rust",
-                preferred_tools: &["robocopy2rust/robocopy2rust_validate"],
-                fallback_query: "presets switch validate",
+                preferred_tools: &[
+                    "robocopy2rust/robocopy2rust_environment",
+                    "robocopy2rust/robocopy2rust_presets",
+                    "robocopy2rust/robocopy2rust_validate",
+                ],
+                fallback_query: "environment presets validate",
                 row_limit: 6,
             },
         ],
@@ -438,7 +445,11 @@ impl RunbookEngine {
         }
 
         // Update cached findings table for Win32 / Iced inspection
-        if let Ok(mut guard) = self.last_findings.lock() {
+        {
+            let mut guard = self
+                .last_findings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|(rb, _)| rb != spec.id);
             for f in &findings {
                 guard.push((spec.id.to_string(), f.clone()));
@@ -461,8 +472,15 @@ impl RunbookEngine {
         let mut exported_manifest_path: Option<String> = None;
         let leaf_path = if let Some(dir) = export_dir {
             fs::create_dir_all(dir)?;
-            let stamp = executed_at.format("%Y%m%dT%H%M%SZ");
-            let report_file = dir.join(format!("{}_{}.{}", spec.id, stamp, export_format.extension()));
+            let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stamp = executed_at.format("%Y%m%dT%H%M%S%3fZ");
+            let report_file = dir.join(format!(
+                "{}_{}_{:04}.{}",
+                spec.id,
+                stamp,
+                seq,
+                export_format.extension()
+            ));
             let temp_report = RunbookReport {
                 runbook_id: spec.id.to_string(),
                 title: spec.title.to_string(),
@@ -548,20 +566,7 @@ impl RunbookEngine {
             };
         };
 
-        // Pass limit only if tool inputSchema accepts `limit`
-        let supports_limit = self
-            .catalog
-            .resolve_tool(&tool_id)
-            .ok()
-            .and_then(|t| t.input_schema.get("properties"))
-            .and_then(Value::as_object)
-            .map(|p| p.contains_key("limit"))
-            .unwrap_or(false);
-        let call_args = if supports_limit {
-            json!({ "limit": step.row_limit })
-        } else {
-            json!({})
-        };
+        let call_args = build_step_call_args(&self.catalog, &tool_id, step.row_limit);
 
         match self.catalog.call_tool(&tool_id, &call_args, ToolExecMode::ReadOnly) {
             Ok(outcome) => {
@@ -612,6 +617,37 @@ impl RunbookEngine {
             Arc::new(RunbookFindingsProvider { engine }),
         ]
     }
+}
+
+fn build_step_call_args(catalog: &SuiteCatalog, tool_id: &str, row_limit: usize) -> Value {
+    let props = catalog
+        .resolve_tool(tool_id)
+        .ok()
+        .and_then(|t| t.input_schema.get("properties").cloned())
+        .and_then(|p| p.as_object().cloned())
+        .unwrap_or_default();
+
+    let mut args = serde_json::Map::new();
+    if props.contains_key("limit") {
+        args.insert("limit".to_string(), json!(row_limit));
+    }
+
+    if tool_id.ends_with("/robocopy2rust_validate") || tool_id.ends_with("/robocopy2rust_build_command") {
+        if props.is_empty() || props.contains_key("preset") {
+            args.insert("preset".to_string(), json!("safe-backup"));
+        }
+        if props.contains_key("source") {
+            args.insert("source".to_string(), json!("."));
+        }
+        if props.contains_key("destination") {
+            args.insert("destination".to_string(), json!("."));
+        }
+        if props.is_empty() || props.contains_key("dry_run") {
+            args.insert("dry_run".to_string(), json!(true));
+        }
+    }
+
+    Value::Object(args)
 }
 
 fn compact_payload_highlights(payload: &Value, max_items: usize) -> (usize, Vec<Value>) {
@@ -746,20 +782,40 @@ impl TableProvider for RunbookFindingsProvider {
 
     fn query(&self, req: &TableQuery) -> Result<TableData, TableError> {
         let schema = self.schema();
-        let cached = self.engine.last_findings.lock().map(|g| g.clone()).unwrap_or_default();
+        let cached = self
+            .engine
+            .last_findings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let source_items: Vec<(String, StepFinding)> = if cached.is_empty() {
-            // Seed with a lightweight host posture run on first view so GUIs are never empty!
-            if let Ok(rep) = self
-                .engine
-                .execute("health_and_security_posture", None, ExportFormat::Json)
-            {
-                rep.findings
-                    .into_iter()
-                    .map(|f| ("health_and_security_posture".to_string(), f))
-                    .collect()
-            } else {
-                Vec::new()
-            }
+            // Avoid blocking the GUI thread with synchronous subprocess probes and never bypass
+            // RouterEngine custody logging: emit an instant local host posture snapshot until a
+            // custody-logged runbook has been executed.
+            let host = collect_host_summary(&self.engine.catalog);
+            vec![(
+                "host_posture".to_string(),
+                StepFinding {
+                    step_id: "host_posture".to_string(),
+                    title: "Local Host & Suite Readiness Snapshot".to_string(),
+                    suite_id: "guap".to_string(),
+                    resolved_tool: Some("guap/host_summary".to_string()),
+                    status: "ready".to_string(),
+                    row_count: 1,
+                    duration_ms: 0,
+                    highlights: vec![json!({
+                        "os": host.os,
+                        "arch": host.arch,
+                        "cores": host.cpu_logical_cores,
+                        "ready_suites": format!("{}/{}", host.discovered_suites_ready, host.discovered_suites_total),
+                        "indexed_tools": host.indexed_tools_total,
+                    })],
+                    note: Some(format!(
+                        "{}/{} suites ready ({} tools indexed); run a runbook via guap_run_runbook or 'guap runbook run <id>' to record custody-logged findings",
+                        host.discovered_suites_ready, host.discovered_suites_total, host.indexed_tools_total
+                    )),
+                },
+            )]
         } else {
             cached
         };
@@ -830,5 +886,34 @@ mod tests {
                 serialized.len()
             );
         }
+    }
+
+    #[test]
+    fn rapid_runbook_executions_emit_unique_filenames_and_findings_provider_is_non_executing() {
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let engine = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+
+        // Findings provider on fresh engine must NOT execute full runbooks or populate last_findings
+        let providers = RunbookEngine::table_providers(Arc::clone(&engine));
+        let initial_findings = providers[1].query(&TableQuery::default()).unwrap();
+        assert_eq!(initial_findings.total_rows, 1);
+        assert!(engine.last_findings.lock().unwrap().is_empty());
+
+        // Rapid consecutive runs into the same directory must never overwrite each other
+        let tmp = tempfile::tempdir().unwrap();
+        let r1 = engine
+            .execute("storage_and_backup_audit", Some(tmp.path()), ExportFormat::Markdown)
+            .unwrap();
+        let r2 = engine
+            .execute("storage_and_backup_audit", Some(tmp.path()), ExportFormat::Markdown)
+            .unwrap();
+        assert_ne!(r1.exported_report_path, r2.exported_report_path);
+        assert_ne!(r1.exported_manifest_path, r2.exported_manifest_path);
+        assert!(PathBuf::from(r1.exported_report_path.unwrap()).is_file());
+        assert!(PathBuf::from(r2.exported_report_path.unwrap()).is_file());
+
+        // Valid schema arguments built for robocopy2rust_validate
+        let args = build_step_call_args(&cat, "robocopy2rust/robocopy2rust_validate", 6);
+        assert!(args.as_object().is_some_and(|m| !m.is_empty()));
     }
 }

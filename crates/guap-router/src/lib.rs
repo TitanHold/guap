@@ -8,7 +8,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -17,12 +17,12 @@ use guap_export::{
     CustodyLeaf, ExportFormat, build_custody_manifest, sha256_hex, sha512_hex, write_custody_manifest_json,
 };
 use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode};
-use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary};
+use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary, find_runbook};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -68,6 +68,9 @@ pub enum RouterError {
 
     #[error("custody audit chain integrity error: {0}")]
     CustodyChainTampered(String),
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,19 +183,29 @@ impl RouterEngine {
         runbooks: Arc<RunbookEngine>,
     ) -> Result<Self, RouterError> {
         fs::create_dir_all(&config.state_dir)?;
-        let conn = if config.in_memory_db {
+        let mut conn = if config.in_memory_db {
             Connection::open_in_memory()?
         } else {
             let db_path = config.state_dir.join("guap_state.sqlite");
             Connection::open(db_path)?
         };
         conn.busy_timeout(Duration::from_secs(5))?;
-        init_schema_and_defaults(&conn)?;
+        if !config.in_memory_db {
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        }
+        init_schema_and_defaults(&mut conn)?;
         Ok(Self {
             config,
             catalog,
             runbooks,
             conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("recovering poisoned SQLite connection mutex in guap-router");
+            poisoned.into_inner()
         })
     }
 
@@ -383,7 +396,7 @@ impl RouterEngine {
 
         let args_str = serde_json::to_string(&card.arguments)?;
         let preview_str = serde_json::to_string(&card.dry_run_preview)?;
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO approval_cards (
                 card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
@@ -408,15 +421,16 @@ impl RouterEngine {
     /// Human-only action: explicitly approve and execute a `pending` Approval Card,
     /// writing a cryptographic Merkle `CustodyManifest` receipt to disk.
     pub fn approve_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
-        // Atomically transition pending -> executing under the SQLite lock so concurrent
-        // approval requests cannot double-execute the mutating downstream action.
+        // Atomically transition pending -> executing inside BEGIN IMMEDIATE so concurrent
+        // threads or processes cannot double-execute the mutating downstream action.
         let mut card = {
-            let conn = self.conn.lock().expect("sqlite mutex poisoned");
-            let claimed = conn.execute(
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let claimed = tx.execute(
                 "UPDATE approval_cards SET status = 'executing' WHERE card_id = ?1 AND status = 'pending'",
                 params![card_id],
             )?;
-            let row = conn
+            let row = tx
                 .query_row(
                     "SELECT card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
                             arguments_json, dry_run_preview_json, execution_result_json,
@@ -430,6 +444,7 @@ impl RouterEngine {
             if claimed == 0 {
                 return Err(RouterError::InvalidCardState(card_id.to_string(), row.status));
             }
+            tx.commit()?;
             row
         };
 
@@ -485,24 +500,27 @@ impl RouterEngine {
         match persist_result {
             Ok((merkle_256, merkle_512)) => {
                 let exec_str = serde_json::to_string(&exec_json)?;
+                let manifest_path_str = manifest_path.display().to_string();
                 {
-                    let conn = self.conn.lock().expect("sqlite mutex poisoned");
-                    conn.execute(
+                    let mut conn = self.lock_conn();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
                         "UPDATE approval_cards
                          SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = ?3, decided_at = ?4
                          WHERE card_id = ?5 AND status = 'executing'",
                         params![new_status, exec_str, merkle_256, decided_at, card.card_id],
                     )?;
+                    insert_custody_entry_in_tx(
+                        &tx,
+                        actor,
+                        &format!("approve_card:{new_status}"),
+                        &card.tool_id,
+                        &merkle_256,
+                        &merkle_512,
+                        &manifest_path_str,
+                    )?;
+                    tx.commit()?;
                 }
-
-                self.record_custody_entry(
-                    actor,
-                    &format!("approve_card:{new_status}"),
-                    &card.tool_id,
-                    &merkle_256,
-                    &merkle_512,
-                    &manifest_path.display().to_string(),
-                )?;
 
                 card.status = new_status;
                 card.execution_result = Some(exec_json);
@@ -516,14 +534,13 @@ impl RouterEngine {
                     "receipt_error": persist_err.to_string(),
                 });
                 let exec_str = serde_json::to_string(&fallback_result).unwrap_or_else(|_| "{}".to_string());
-                if let Ok(conn) = self.conn.lock() {
-                    let _ = conn.execute(
-                        "UPDATE approval_cards
-                         SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = NULL, decided_at = ?3
-                         WHERE card_id = ?4 AND status = 'executing'",
-                        params![new_status, exec_str, decided_at, card.card_id],
-                    );
-                }
+                let conn = self.lock_conn();
+                let _ = conn.execute(
+                    "UPDATE approval_cards
+                     SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = NULL, decided_at = ?3
+                     WHERE card_id = ?4 AND status = 'executing'",
+                    params![new_status, exec_str, decided_at, card.card_id],
+                );
                 Err(persist_err)
             }
         }
@@ -533,15 +550,18 @@ impl RouterEngine {
         let decided_at = Utc::now().to_rfc3339();
         let reject_note = json!({ "rejected_by": actor, "decided_at": decided_at });
         let reject_str = serde_json::to_string(&reject_note)?;
+        let reject_sha256 = sha256_hex(reject_str.as_bytes());
+        let reject_sha512 = sha512_hex(reject_str.as_bytes());
         let mut card = {
-            let conn = self.conn.lock().expect("sqlite mutex poisoned");
-            let changed = conn.execute(
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
                 "UPDATE approval_cards
                  SET status = 'rejected', execution_result_json = ?1, decided_at = ?2
                  WHERE card_id = ?3 AND status = 'pending'",
                 params![reject_str, decided_at, card_id],
             )?;
-            let row = conn
+            let row = tx
                 .query_row(
                     "SELECT card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
                             arguments_json, dry_run_preview_json, execution_result_json,
@@ -555,6 +575,16 @@ impl RouterEngine {
             if changed == 0 {
                 return Err(RouterError::InvalidCardState(card_id.to_string(), row.status));
             }
+            insert_custody_entry_in_tx(
+                &tx,
+                actor,
+                "reject_card",
+                &row.tool_id,
+                &reject_sha256,
+                &reject_sha512,
+                &format!("memory://approvals/{card_id}/rejected"),
+            )?;
+            tx.commit()?;
             row
         };
         card.status = "rejected".to_string();
@@ -564,7 +594,7 @@ impl RouterEngine {
     }
 
     pub fn get_card(&self, card_id: &str) -> Result<ApprovalCard, RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         let row = conn
             .query_row(
                 "SELECT card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
@@ -579,7 +609,7 @@ impl RouterEngine {
     }
 
     pub fn list_cards(&self, status_filter: Option<&str>) -> Result<Vec<ApprovalCard>, RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         let mut cards = Vec::new();
         if let Some(st) = status_filter {
             let mut stmt = conn.prepare(
@@ -608,7 +638,7 @@ impl RouterEngine {
     }
 
     pub fn count_pending_cards(&self) -> Result<usize, RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM approval_cards WHERE status = 'pending'",
             [],
@@ -619,7 +649,7 @@ impl RouterEngine {
 
     /// Meta-Tool 6: `guap_manage_schedule`
     pub fn list_job_profiles(&self) -> Result<Vec<JobProfile>, RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status
              FROM job_profiles ORDER BY profile_id ASC",
@@ -632,6 +662,32 @@ impl RouterEngine {
         Ok(out)
     }
 
+    fn validate_job_steps(&self, steps: &[JobProfileStep]) -> Result<(), RouterError> {
+        for step in steps {
+            match step.kind.as_str() {
+                "runbook" => {
+                    if find_runbook(&step.target).is_none() {
+                        return Err(RouterError::Runbook(RunbookError::UnknownRunbook(step.target.clone())));
+                    }
+                }
+                "readonly_tool" => {
+                    let tool = self.catalog.resolve_tool(&step.target)?;
+                    if !tool.read_only {
+                        return Err(RouterError::Catalog(CatalogError::MutatingBlocked(
+                            tool.qualified_id.clone(),
+                        )));
+                    }
+                }
+                other => {
+                    return Err(RouterError::InvalidInput(format!(
+                        "unsupported deterministic step kind '{other}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn stage_job_profile(
         &self,
         profile_id: &str,
@@ -639,9 +695,23 @@ impl RouterEngine {
         schedule_hint: &str,
         steps: Vec<JobProfileStep>,
     ) -> Result<JobProfile, RouterError> {
+        let profile_id = validate_profile_id(profile_id)?;
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(RouterError::InvalidInput(
+                "job profile name must not be empty".to_string(),
+            ));
+        }
+        let clean_sched = schedule_hint.trim();
+        if clean_sched.is_empty() {
+            return Err(RouterError::InvalidInput("schedule_hint must not be empty".to_string()));
+        }
+        self.validate_job_steps(&steps)?;
+
         let steps_json = serde_json::to_string(&steps)?;
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let existing_approved: Option<i64> = conn
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_approved: Option<i64> = tx
             .query_row(
                 "SELECT approved FROM job_profiles WHERE profile_id = ?1",
                 params![profile_id],
@@ -651,7 +721,7 @@ impl RouterEngine {
         if existing_approved.is_some_and(|v| v != 0) {
             return Err(RouterError::JobProfileProtected(profile_id.to_string()));
         }
-        let changed = conn.execute(
+        let changed = tx.execute(
             "INSERT INTO job_profiles
              (profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status)
              VALUES (?1, ?2, ?3, 0, 0, ?4, NULL, 'staged_pending_approval')
@@ -664,15 +734,16 @@ impl RouterEngine {
                last_run_at = NULL,
                last_status = 'staged_pending_approval'
              WHERE job_profiles.approved = 0",
-            params![profile_id, name, schedule_hint, steps_json],
+            params![profile_id, clean_name, clean_sched, steps_json],
         )?;
         if changed == 0 {
             return Err(RouterError::JobProfileProtected(profile_id.to_string()));
         }
+        tx.commit()?;
         Ok(JobProfile {
             profile_id: profile_id.to_string(),
-            name: name.to_string(),
-            schedule_hint: schedule_hint.to_string(),
+            name: clean_name.to_string(),
+            schedule_hint: clean_sched.to_string(),
             enabled: false,
             approved: false,
             steps,
@@ -682,21 +753,115 @@ impl RouterEngine {
     }
 
     pub fn approve_job_profile(&self, profile_id: &str) -> Result<JobProfile, RouterError> {
-        {
-            let conn = self.conn.lock().expect("sqlite mutex poisoned");
-            let changed = conn.execute(
-                "UPDATE job_profiles SET approved = 1, enabled = 1, last_status = 'approved' WHERE profile_id = ?1",
-                params![profile_id],
-            )?;
-            if changed == 0 {
-                return Err(RouterError::JobNotFound(profile_id.to_string()));
-            }
+        self.approve_job_profile_as(profile_id, "operator")
+    }
+
+    pub fn approve_job_profile_as(&self, profile_id: &str, actor: &str) -> Result<JobProfile, RouterError> {
+        let profile_id = validate_profile_id(profile_id)?;
+        let decided_at = Utc::now().to_rfc3339();
+        let payload = serde_json::to_vec(&json!({
+            "profile_id": profile_id,
+            "approved_by": actor,
+            "decided_at": decided_at,
+            "action": "approve_job_profile",
+        }))?;
+        let m256 = sha256_hex(&payload);
+        let m512 = sha512_hex(&payload);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE job_profiles SET approved = 1, enabled = 1, last_status = 'approved' WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        if changed == 0 {
+            return Err(RouterError::JobNotFound(profile_id.to_string()));
         }
-        self.get_job_profile(profile_id)
+        insert_custody_entry_in_tx(
+            &tx,
+            actor,
+            "approve_job_profile",
+            profile_id,
+            &m256,
+            &m512,
+            &format!("memory://jobs/{profile_id}/approved"),
+        )?;
+        let job = tx
+            .query_row(
+                "SELECT profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status
+                 FROM job_profiles WHERE profile_id = ?1",
+                params![profile_id],
+                map_job_row,
+            )
+            .optional()?
+            .ok_or_else(|| RouterError::JobNotFound(profile_id.to_string()))?;
+        tx.commit()?;
+        Ok(job)
+    }
+
+    pub fn set_job_profile_enabled(
+        &self,
+        profile_id: &str,
+        enabled: bool,
+        actor: &str,
+    ) -> Result<JobProfile, RouterError> {
+        let profile_id = validate_profile_id(profile_id)?;
+        let decided_at = Utc::now().to_rfc3339();
+        let op = if enabled {
+            "enable_job_profile"
+        } else {
+            "disable_job_profile"
+        };
+        let payload = serde_json::to_vec(&json!({
+            "profile_id": profile_id,
+            "actor": actor,
+            "decided_at": decided_at,
+            "enabled": enabled,
+        }))?;
+        let m256 = sha256_hex(&payload);
+        let m512 = sha512_hex(&payload);
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status
+                 FROM job_profiles WHERE profile_id = ?1",
+                params![profile_id],
+                map_job_row,
+            )
+            .optional()?
+            .ok_or_else(|| RouterError::JobNotFound(profile_id.to_string()))?;
+        if enabled && !existing.approved {
+            return Err(RouterError::JobNotApproved(profile_id.to_string()));
+        }
+        let status_label = if enabled { "enabled" } else { "disabled" };
+        tx.execute(
+            "UPDATE job_profiles SET enabled = ?1, last_status = ?2 WHERE profile_id = ?3",
+            params![i64::from(enabled), status_label, profile_id],
+        )?;
+        insert_custody_entry_in_tx(
+            &tx,
+            actor,
+            op,
+            profile_id,
+            &m256,
+            &m512,
+            &format!("memory://jobs/{profile_id}/{status_label}"),
+        )?;
+        let updated = tx
+            .query_row(
+                "SELECT profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status
+                 FROM job_profiles WHERE profile_id = ?1",
+                params![profile_id],
+                map_job_row,
+            )
+            .optional()?
+            .ok_or_else(|| RouterError::JobNotFound(profile_id.to_string()))?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn get_job_profile(&self, profile_id: &str) -> Result<JobProfile, RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status
              FROM job_profiles WHERE profile_id = ?1",
@@ -753,7 +918,7 @@ impl RouterEngine {
             "completed_with_errors"
         };
         {
-            let conn = self.conn.lock().expect("sqlite mutex poisoned");
+            let conn = self.lock_conn();
             conn.execute(
                 "UPDATE job_profiles SET last_run_at = ?1, last_status = ?2 WHERE profile_id = ?3",
                 params![now, status_label, profile_id],
@@ -770,7 +935,7 @@ impl RouterEngine {
     }
 
     pub fn list_custody_entries(&self) -> Result<Vec<CustodyAuditEntry>, RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
                     manifest_path, prev_receipt_hash, entry_hash
@@ -787,7 +952,7 @@ impl RouterEngine {
     /// Verify the entire `custody_log` hash chain in insertion (`rowid ASC`) order.
     /// Detects field modification on any row (including the tail), row deletion, or row reordering.
     pub fn verify_custody_chain(&self) -> Result<(), RouterError> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
                     manifest_path, prev_receipt_hash, entry_hash
@@ -834,52 +999,18 @@ impl RouterEngine {
         merkle_sha512: &str,
         manifest_path: &str,
     ) -> Result<(), RouterError> {
-        let now = Utc::now();
-        let recorded_at = now.to_rfc3339();
-        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
-        let receipt_id = format!(
-            "rcpt-{}",
-            &sha256_hex(format!("{now}:{seq}:{operation}:{target_id}").as_bytes())[..10]
-        );
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        let prev_receipt_hash = conn
-            .query_row(
-                "SELECT entry_hash FROM custody_log ORDER BY rowid DESC LIMIT 1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .filter(|h| !h.is_empty())
-            .unwrap_or_else(|| CUSTODY_GENESIS_HASH.to_string());
-        let entry_hash = compute_custody_entry_hash(
-            &receipt_id,
-            &recorded_at,
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_custody_entry_in_tx(
+            &tx,
             actor,
             operation,
             target_id,
             merkle_sha256,
             merkle_sha512,
             manifest_path,
-            &prev_receipt_hash,
-        );
-        conn.execute(
-            "INSERT INTO custody_log
-             (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
-              manifest_path, prev_receipt_hash, entry_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                receipt_id,
-                recorded_at,
-                actor,
-                operation,
-                target_id,
-                merkle_sha256,
-                merkle_sha512,
-                manifest_path,
-                prev_receipt_hash,
-                entry_hash,
-            ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -940,8 +1071,91 @@ impl RouterEngine {
     }
 }
 
-fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(
+fn validate_profile_id(profile_id: &str) -> Result<&str, RouterError> {
+    let trimmed = profile_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(RouterError::InvalidInput(
+            "profile_id must be 1..=64 ASCII characters".to_string(),
+        ));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(RouterError::InvalidInput(format!(
+            "profile_id '{trimmed}' contains invalid characters (allowed: A-Z, a-z, 0-9, '_', '-')"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn insert_custody_entry_in_tx(
+    tx: &Transaction<'_>,
+    actor: &str,
+    operation: &str,
+    target_id: &str,
+    merkle_sha256: &str,
+    merkle_sha512: &str,
+    manifest_path: &str,
+) -> Result<(), rusqlite::Error> {
+    let now = Utc::now();
+    let recorded_at = now.to_rfc3339();
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let receipt_id = format!(
+        "rcpt-{}",
+        &sha256_hex(
+            format!(
+                "{}:{pid}:{seq}:{operation}:{target_id}:{merkle_sha256}",
+                now.timestamp_nanos_opt().unwrap_or(0)
+            )
+            .as_bytes()
+        )[..12]
+    );
+    let prev_receipt_hash = tx
+        .query_row(
+            "SELECT entry_hash FROM custody_log ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| CUSTODY_GENESIS_HASH.to_string());
+    let entry_hash = compute_custody_entry_hash(
+        &receipt_id,
+        &recorded_at,
+        actor,
+        operation,
+        target_id,
+        merkle_sha256,
+        merkle_sha512,
+        manifest_path,
+        &prev_receipt_hash,
+    );
+    tx.execute(
+        "INSERT INTO custody_log
+         (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
+          manifest_path, prev_receipt_hash, entry_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            receipt_id,
+            recorded_at,
+            actor,
+            operation,
+            target_id,
+            merkle_sha256,
+            merkle_sha512,
+            manifest_path,
+            prev_receipt_hash,
+            entry_hash,
+        ],
+    )?;
+    Ok(())
+}
+
+fn init_schema_and_defaults(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS approval_cards (
             card_id TEXT PRIMARY KEY,
             created_at TEXT NOT NULL,
@@ -983,7 +1197,7 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
     // Idempotent schema migration for pre-existing SQLite databases lacking hash-chain columns.
     let mut existing_cols = Vec::new();
     {
-        let mut stmt = conn.prepare("PRAGMA table_info(custody_log)")?;
+        let mut stmt = tx.prepare("PRAGMA table_info(custody_log)")?;
         let iter = stmt.query_map([], |r| r.get::<_, String>(1))?;
         for col in iter {
             existing_cols.push(col?);
@@ -992,22 +1206,29 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
     let has_prev_hash = existing_cols.iter().any(|c| c == "prev_receipt_hash");
     let has_entry_hash = existing_cols.iter().any(|c| c == "entry_hash");
     if !has_prev_hash {
-        conn.execute(
+        tx.execute(
             "ALTER TABLE custody_log ADD COLUMN prev_receipt_hash TEXT NOT NULL DEFAULT 'GENESIS'",
             [],
         )?;
     }
     if !has_entry_hash {
-        conn.execute(
+        tx.execute(
             "ALTER TABLE custody_log ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''",
             [],
         )?;
-        // One-time backfill sealing any pre-existing legacy rows in rowid order during migration.
-        let mut legacy_rows = Vec::new();
+    }
+
+    // Idempotently seal any unsealed legacy rows (empty entry_hash) in rowid ASC order
+    // inside the same BEGIN IMMEDIATE transaction so concurrent openers cannot interleave.
+    let unsealed_count: i64 = tx.query_row("SELECT COUNT(*) FROM custody_log WHERE entry_hash = ''", [], |r| {
+        r.get(0)
+    })?;
+    if unsealed_count > 0 {
+        let mut all_rows = Vec::new();
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT rowid, receipt_id, recorded_at, actor, operation, target_id,
-                        merkle_sha256, merkle_sha512, manifest_path
+                        merkle_sha256, merkle_sha512, manifest_path, entry_hash
                  FROM custody_log ORDER BY rowid ASC",
             )?;
             let iter = stmt.query_map([], |r| {
@@ -1021,34 +1242,39 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
                 ))
             })?;
             for row in iter {
-                legacy_rows.push(row?);
+                all_rows.push(row?);
             }
         }
         let mut prev_hash = CUSTODY_GENESIS_HASH.to_string();
-        for (rowid, receipt_id, recorded_at, actor, operation, target_id, m256, m512, mpath) in legacy_rows {
-            let entry_hash = compute_custody_entry_hash(
-                &receipt_id,
-                &recorded_at,
-                &actor,
-                &operation,
-                &target_id,
-                &m256,
-                &m512,
-                &mpath,
-                &prev_hash,
-            );
-            conn.execute(
-                "UPDATE custody_log SET prev_receipt_hash = ?1, entry_hash = ?2 WHERE rowid = ?3",
-                params![prev_hash, entry_hash, rowid],
-            )?;
-            prev_hash = entry_hash;
+        for (rowid, receipt_id, recorded_at, actor, operation, target_id, m256, m512, mpath, cur_hash) in all_rows {
+            if cur_hash.is_empty() {
+                let entry_hash = compute_custody_entry_hash(
+                    &receipt_id,
+                    &recorded_at,
+                    &actor,
+                    &operation,
+                    &target_id,
+                    &m256,
+                    &m512,
+                    &mpath,
+                    &prev_hash,
+                );
+                tx.execute(
+                    "UPDATE custody_log SET prev_receipt_hash = ?1, entry_hash = ?2 WHERE rowid = ?3",
+                    params![prev_hash, entry_hash, rowid],
+                )?;
+                prev_hash = entry_hash;
+            } else {
+                prev_hash = cur_hash;
+            }
         }
     }
 
-    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM job_profiles", [], |r| r.get(0))?;
+    let existing: i64 = tx.query_row("SELECT COUNT(*) FROM job_profiles", [], |r| r.get(0))?;
     if existing == 0 {
         let weekly_steps = serde_json::to_string(&vec![JobProfileStep {
             kind: "runbook".to_string(),
@@ -1056,8 +1282,8 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
             arguments: json!({}),
         }])
         .unwrap_or_else(|_| "[]".to_string());
-        conn.execute(
-            "INSERT INTO job_profiles (profile_id, name, schedule_hint, enabled, approved, steps_json, last_status)
+        tx.execute(
+            "INSERT OR IGNORE INTO job_profiles (profile_id, name, schedule_hint, enabled, approved, steps_json, last_status)
              VALUES ('weekly_health_audit', 'Weekly Endpoint Health & Security Posture', 'SUN 09:00', 1, 1, ?1, 'ready')",
             params![weekly_steps],
         )?;
@@ -1068,12 +1294,13 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
             arguments: json!({}),
         }])
         .unwrap_or_else(|_| "[]".to_string());
-        conn.execute(
-            "INSERT INTO job_profiles (profile_id, name, schedule_hint, enabled, approved, steps_json, last_status)
+        tx.execute(
+            "INSERT OR IGNORE INTO job_profiles (profile_id, name, schedule_hint, enabled, approved, steps_json, last_status)
              VALUES ('nightly_storage_audit', 'Nightly Storage, SMART & Backup Readiness Audit', 'DAILY 02:00', 1, 1, ?1, 'ready')",
             params![storage_steps],
         )?;
     }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1170,7 +1397,11 @@ fn bound_payload(payload: &Value, max_rows: usize, max_bytes: usize) -> Value {
     if encoded.len() <= max_bytes {
         candidate
     } else {
-        let snippet: String = encoded.chars().take(max_bytes).collect();
+        let mut end = encoded.len().min(max_bytes);
+        while end > 0 && !encoded.is_char_boundary(end) {
+            end -= 1;
+        }
+        let snippet = encoded[..end].to_string();
         json!({
             "truncated": true,
             "original_bytes": encoded.len(),
@@ -1401,7 +1632,7 @@ impl ActionCommand for StageFixMetaTool {
         })
     }
 
-    fn execute(&self, args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+    fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let tool = args
             .get("tool")
             .and_then(Value::as_str)
@@ -1412,6 +1643,25 @@ impl ActionCommand for StageFixMetaTool {
             .ok_or_else(|| McpToolError::InvalidParams("missing string 'rationale'".to_string()))?;
         let rollback_hint = args.get("rollback_hint").and_then(Value::as_str).unwrap_or("");
         let sub_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        if dry_run {
+            let preview = self
+                .router
+                .catalog
+                .call_tool(tool, &sub_args, ToolExecMode::DryRunPreview)
+                .map_err(|e| match e {
+                    CatalogError::NotMutating(msg) => McpToolError::InvalidParams(msg),
+                    CatalogError::ToolNotFound(msg) => McpToolError::NotFound(msg),
+                    other => McpToolError::ExecutionFailed(other.to_string()),
+                })?;
+            return Ok(json!({
+                "dry_run": true,
+                "staged": false,
+                "requires_human_approval": true,
+                "tool": preview.qualified_id,
+                "dry_run_preview": preview.payload,
+            }));
+        }
 
         let card = self
             .router
@@ -1464,7 +1714,7 @@ impl ActionCommand for ManageScheduleMetaTool {
         })
     }
 
-    fn execute(&self, args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+    fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
             "list" => {
@@ -1479,6 +1729,7 @@ impl ActionCommand for ManageScheduleMetaTool {
                     .get("profile_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| McpToolError::InvalidParams("missing 'profile_id'".to_string()))?;
+                let id = validate_profile_id(id).map_err(|e| McpToolError::InvalidParams(e.to_string()))?;
                 let profile = self
                     .router
                     .get_job_profile(id)
@@ -1490,12 +1741,36 @@ impl ActionCommand for ManageScheduleMetaTool {
                     .get("profile_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| McpToolError::InvalidParams("missing 'profile_id'".to_string()))?;
+                let id = validate_profile_id(id).map_err(|e| McpToolError::InvalidParams(e.to_string()))?;
                 let name = args.get("name").and_then(Value::as_str).unwrap_or(id);
                 let sched = args.get("schedule_hint").and_then(Value::as_str).unwrap_or("MANUAL");
                 let rb = args
                     .get("runbook_id")
                     .and_then(Value::as_str)
                     .unwrap_or("health_and_security_posture");
+                if find_runbook(rb).is_none() {
+                    return Err(McpToolError::InvalidParams(format!("unknown runbook_id '{rb}'")));
+                }
+                if dry_run {
+                    if let Ok(existing) = self.router.get_job_profile(id)
+                        && existing.approved
+                    {
+                        return Err(McpToolError::PolicyDenied(format!(
+                            "approved job profile '{id}' cannot be overwritten via stage"
+                        )));
+                    }
+                    return Ok(json!({
+                        "dry_run": true,
+                        "staged": false,
+                        "requires_human_approval": true,
+                        "would_stage": {
+                            "profile_id": id,
+                            "name": name.trim(),
+                            "schedule_hint": sched.trim(),
+                            "runbook_id": rb,
+                        }
+                    }));
+                }
                 let staged = self
                     .router
                     .stage_job_profile(
@@ -1512,6 +1787,10 @@ impl ActionCommand for ManageScheduleMetaTool {
                         RouterError::JobProfileProtected(msg) => McpToolError::PolicyDenied(format!(
                             "approved job profile '{msg}' cannot be overwritten via stage"
                         )),
+                        RouterError::InvalidInput(msg) => McpToolError::InvalidParams(msg),
+                        RouterError::Runbook(RunbookError::UnknownRunbook(msg)) => {
+                            McpToolError::InvalidParams(format!("unknown runbook_id '{msg}'"))
+                        }
                         other => McpToolError::ExecutionFailed(other.to_string()),
                     })?;
                 Ok(json!({
@@ -2268,5 +2547,177 @@ mod tests {
         assert_eq!(entries[1].prev_receipt_hash, CUSTODY_GENESIS_HASH);
         assert_eq!(entries[0].prev_receipt_hash, entries[1].entry_hash);
         router2.verify_custody_chain().unwrap();
+    }
+
+    #[test]
+    fn multi_connection_concurrent_custody_writes_preserve_linear_hash_chain() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = RouterConfig {
+            state_dir: tmp.path().to_path_buf(),
+            in_memory_db: false,
+            llm_endpoint: "http://127.0.0.1:9931/v1/chat/completions".to_string(),
+        };
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+
+        let threads = 4usize;
+        let writes_per_thread = 5usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for t in 0..threads {
+            let cfg_t = cfg.clone();
+            let cat_t = Arc::clone(&cat);
+            let rb_t = Arc::clone(&rb);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                // Separate SQLite connection per thread simulates concurrent processes
+                let engine = RouterEngine::new(cfg_t, cat_t, rb_t).unwrap();
+                b.wait();
+                for iter in 0..writes_per_thread {
+                    engine
+                        .execute_runbook_with_custody(
+                            "health_and_security_posture",
+                            None,
+                            ExportFormat::Json,
+                            &format!("worker-{t}-{iter}"),
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let verifier = RouterEngine::new(cfg, cat, rb).unwrap();
+        let entries = verifier.list_custody_entries().unwrap();
+        assert_eq!(entries.len(), threads * writes_per_thread);
+        verifier.verify_custody_chain().unwrap();
+
+        // Confirm WAL mode is enabled on file-backed DB
+        let mode: String = verifier
+            .lock_conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn stage_dry_run_validation_custody_events_and_utf8_byte_bounding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
+        let mcp = RouterEngine::build_mcp_registry(Arc::clone(&router));
+
+        // 1. guap_stage_fix dry_run=true previews without persisting an Approval Card
+        let stage_dry = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_stage_fix",
+                    "arguments": {
+                        "tool": "sys2rust/service_set_start_mode",
+                        "rationale": "dry run only",
+                        "dry_run": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(stage_dry["result"]["isError"], json!(false));
+        assert_eq!(router.list_cards(None).unwrap().len(), 0);
+
+        // 2. guap_manage_schedule rejects invalid profile_id & unknown runbook_id, and respects dry_run=true
+        let bad_profile = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_manage_schedule",
+                    "arguments": { "action": "stage", "profile_id": "../evil", "runbook_id": "health_and_security_posture" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(bad_profile["error"]["code"], json!(-32602));
+
+        let bad_rb = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_manage_schedule",
+                    "arguments": { "action": "stage", "profile_id": "valid_job", "runbook_id": "nonexistent_rb" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(bad_rb["error"]["code"], json!(-32602));
+
+        let sched_dry = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_manage_schedule",
+                    "arguments": {
+                        "action": "stage",
+                        "profile_id": "dry_run_job",
+                        "runbook_id": "health_and_security_posture",
+                        "dry_run": true
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(sched_dry["result"]["isError"], json!(false));
+        assert!(router.get_job_profile("dry_run_job").is_err());
+
+        // 3. Rejection, job approval, and job disable/enable atomically record chained custody entries
+        let card = router
+            .stage_fix("sys2rust/service_set_start_mode", &json!({}), "reject audit", "none")
+            .unwrap();
+        router.reject_card(&card.card_id, "auditor").unwrap();
+        router
+            .stage_job_profile(
+                "audit_job",
+                "Audit Job",
+                "DAILY 01:00",
+                vec![JobProfileStep {
+                    kind: "runbook".to_string(),
+                    target: "health_and_security_posture".to_string(),
+                    arguments: json!({}),
+                }],
+            )
+            .unwrap();
+        router.approve_job_profile_as("audit_job", "auditor").unwrap();
+        let disabled = router.set_job_profile_enabled("audit_job", false, "auditor").unwrap();
+        assert!(!disabled.enabled);
+        let enabled = router.set_job_profile_enabled("audit_job", true, "auditor").unwrap();
+        assert!(enabled.enabled);
+
+        let entries = router.list_custody_entries().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().any(|e| e.operation == "reject_card"));
+        assert!(entries.iter().any(|e| e.operation == "approve_job_profile"));
+        assert!(entries.iter().any(|e| e.operation == "disable_job_profile"));
+        assert!(entries.iter().any(|e| e.operation == "enable_job_profile"));
+        router.verify_custody_chain().unwrap();
+
+        // 4. bound_payload strictly bounds UTF-8 byte length (not char count)
+        let multibyte = json!({ "msg": "🚀".repeat(400) });
+        let bounded = bound_payload(&multibyte, 10, 128);
+        assert_eq!(bounded["truncated"], json!(true));
+        let excerpt = bounded["excerpt"].as_str().unwrap();
+        assert!(
+            excerpt.len() <= 128,
+            "excerpt exceeded 128 UTF-8 bytes: {}",
+            excerpt.len()
+        );
     }
 }

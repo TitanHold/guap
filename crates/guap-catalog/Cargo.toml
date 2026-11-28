@@ -6,6 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
 description = "Federated GUAP suite discovery, MCP schema indexing, and stdio JSON-RPC client across the 10 GUAP domain suites"
 
 [dependencies]

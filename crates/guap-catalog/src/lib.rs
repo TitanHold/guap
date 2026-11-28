@@ -6,12 +6,16 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_STDIO_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_CAPTURE_BYTES: usize = 16 * 1024;
+const CHILD_EOF_GRACE: Duration = Duration::from_millis(250);
 
 use guap_mcp::MCP_PROTOCOL_VERSION;
 use guap_table::{
@@ -607,17 +611,44 @@ impl SuiteCatalog {
 
         let extra_flags = build_downstream_extra_flags(suite, self.config.prefer_suite_offline_flag, exec_mode);
 
-        let payload = invoke_mcp_stdio_call(
+        let payload_res = invoke_mcp_stdio_call(
             launch,
             &extra_flags,
             &tool.tool_name,
-            &Value::Object(arg_obj),
+            &Value::Object(arg_obj.clone()),
             self.config.call_timeout,
-        )
-        .map_err(|err| match err {
-            StdioCallError::Timeout(ms) => CatalogError::Timeout(tool.qualified_id.clone(), ms),
-            StdioCallError::Other(msg) => CatalogError::Execution(tool.qualified_id.clone(), msg),
-        })?;
+        );
+
+        let payload = match payload_res {
+            Ok(val) => val,
+            Err(StdioCallError::Other(msg))
+                if exec_mode == ToolExecMode::DryRunPreview
+                    && extra_flags.iter().any(|f| f == "--dry-run-only")
+                    && is_unrecognized_dry_run_only_error(&msg) =>
+            {
+                // Safe fallback for downstream suite binaries not yet updated with `--dry-run-only`:
+                // `call_tool` has ALREADY gated on `supports_dry_run_arg == true`, forced `dry_run = true`,
+                // and stripped `confirm_destructive`.
+                let mut fallback_flags: Vec<String> =
+                    extra_flags.into_iter().filter(|f| f != "--dry-run-only").collect();
+                if suite.supports_allow_mutating_flag {
+                    fallback_flags.push("--allow-mutating".to_string());
+                }
+                invoke_mcp_stdio_call(
+                    launch,
+                    &fallback_flags,
+                    &tool.tool_name,
+                    &Value::Object(arg_obj),
+                    self.config.call_timeout,
+                )
+                .map_err(|err| match err {
+                    StdioCallError::Timeout(ms) => CatalogError::Timeout(tool.qualified_id.clone(), ms),
+                    StdioCallError::Other(m) => CatalogError::Execution(tool.qualified_id.clone(), m),
+                })?
+            }
+            Err(StdioCallError::Timeout(ms)) => return Err(CatalogError::Timeout(tool.qualified_id.clone(), ms)),
+            Err(StdioCallError::Other(msg)) => return Err(CatalogError::Execution(tool.qualified_id.clone(), msg)),
+        };
 
         Ok(ToolCallOutcome {
             suite_id: tool.suite_id.clone(),
@@ -966,6 +997,95 @@ fn probe_suite_tools(launch: &McpLaunchSpec) -> Result<Vec<Value>, String> {
     probe_suite_tools_stdio(launch, Duration::from_secs(4))
 }
 
+fn spawn_stderr_drain(stderr: Option<ChildStderr>) -> Option<thread::JoinHandle<String>> {
+    let mut pipe = stderr?;
+    Some(thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_STDERR_CAPTURE_BYTES {
+                        let avail = MAX_STDERR_CAPTURE_BYTES - captured.len();
+                        captured.extend_from_slice(&chunk[..n.min(avail)]);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
+    }))
+}
+
+fn collect_stderr_snippet(handle: Option<thread::JoinHandle<String>>) -> String {
+    handle.and_then(|h| h.join().ok()).unwrap_or_default()
+}
+
+fn reap_child_gracefully(child: &mut Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    total_read: &mut usize,
+    max_total: usize,
+) -> Result<bool, String> {
+    line_buf.clear();
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("stdout read error: {e}")),
+        };
+        if avail.is_empty() {
+            return Ok(!line_buf.is_empty());
+        }
+        let (consume, found_nl) = match avail.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (avail.len(), false),
+        };
+        let next_total = total_read.saturating_add(consume);
+        if next_total > max_total {
+            return Err(format!("downstream MCP stdout exceeded {max_total} byte safety cap"));
+        }
+        line_buf.extend_from_slice(&avail[..consume]);
+        *total_read = next_total;
+        reader.consume(consume);
+        if found_nl {
+            return Ok(true);
+        }
+    }
+}
+
+fn is_unrecognized_dry_run_only_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("--dry-run-only")
+        || lower.contains("unexpected argument")
+        || lower.contains("unrecognized option")
+        || lower.contains("unknown option")
+}
+
 fn probe_suite_tools_stdio(launch: &McpLaunchSpec, timeout: Duration) -> Result<Vec<Value>, String> {
     let mut cmd = Command::new(&launch.program);
     cmd.args(&launch.prefix_args)
@@ -978,6 +1098,38 @@ fn probe_suite_tools_stdio(launch: &McpLaunchSpec, timeout: Duration) -> Result<
         .map_err(|e| format!("spawn failed ({}): {e}", launch.display_command()))?;
     let mut stdin = child.stdin.take().ok_or_else(|| "missing child stdin".to_string())?;
     let stdout = child.stdout.take().ok_or_else(|| "missing child stdout".to_string())?;
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+
+    // Start stdout reader BEFORE writing stdin so a fast/large reply cannot deadlock pipe buffers.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        let mut total_read = 0usize;
+        loop {
+            match read_bounded_line(&mut reader, &mut line_buf, &mut total_read, MAX_STDIO_OUTPUT_BYTES) {
+                Ok(false) => break,
+                Ok(true) => {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && val.get("id") == Some(&json!(2))
+                    {
+                        let _ = tx.send(Ok(val));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(Err("EOF before tools/list response".to_string()));
+    });
 
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -992,44 +1144,45 @@ fn probe_suite_tools_stdio(launch: &McpLaunchSpec, timeout: Duration) -> Result<
     let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
     let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} });
     let lines = format!("{init_req}\n{notif}\n{list_req}\n");
-    let _ = stdin.write_all(lines.as_bytes()).and_then(|_| stdin.flush());
-    drop(stdin);
-
-    let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else { break };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                && val.get("id") == Some(&json!(2))
-            {
-                let _ = tx.send(Ok(val));
-                return;
-            }
-        }
-        let _ = tx.send(Err("EOF before tools/list response".to_string()));
+        let _ = stdin.write_all(lines.as_bytes()).and_then(|_| stdin.flush());
+        drop(stdin);
     });
 
     let res = rx.recv_timeout(timeout);
-    let _ = child.kill();
-    let _ = child.wait();
-
-    let resp = res
-        .map_err(|_| format!("timed out probing tools/list on {}", launch.display_command()))?
-        .map_err(|e| format!("tools/list failed on {}: {e}", launch.display_command()))?;
-
-    resp.get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(Value::as_array)
-        .cloned()
-        .ok_or_else(|| "missing result.tools array in JSON-RPC response".to_string())
+    match res {
+        Ok(Ok(resp)) => {
+            reap_child_gracefully(&mut child, CHILD_EOF_GRACE);
+            let _ = collect_stderr_snippet(stderr_handle);
+            resp.get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(|| "missing result.tools array in JSON-RPC response".to_string())
+        }
+        Ok(Err(e)) => {
+            reap_child_gracefully(&mut child, CHILD_EOF_GRACE);
+            let stderr_snip = collect_stderr_snippet(stderr_handle);
+            if stderr_snip.is_empty() {
+                Err(format!("tools/list failed on {}: {e}", launch.display_command()))
+            } else {
+                Err(format!(
+                    "tools/list failed on {}: {e} (stderr: {stderr_snip})",
+                    launch.display_command()
+                ))
+            }
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = collect_stderr_snippet(stderr_handle);
+            Err(format!("timed out probing tools/list on {}", launch.display_command()))
+        }
+    }
 }
 
 fn probe_suite_tools_cli(launch: &McpLaunchSpec, timeout: Duration) -> Result<Vec<Value>, String> {
+    let deadline = Instant::now() + timeout;
     let launch_clone = launch.clone();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -1040,28 +1193,82 @@ fn probe_suite_tools_cli(launch: &McpLaunchSpec, timeout: Duration) -> Result<Ve
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child_res = cmd.spawn();
-        let _ = tx.send(child_res);
+        if let Err(mpsc::SendError(Ok(mut orphan))) = tx.send(child_res) {
+            // Receiver timed out before spawn completed; reap child immediately so it never leaks.
+            let _ = orphan.kill();
+            let _ = orphan.wait();
+        }
     });
 
     let mut child = rx
-        .recv_timeout(timeout)
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| format!("timed out spawning --tools on {}", launch.display_command()))?
         .map_err(|e| format!("failed spawning {}: {e}", launch.display_command()))?;
 
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
     let (out_tx, out_rx) = mpsc::channel();
-    let mut stdout = child.stdout.take().ok_or_else(|| "missing stdout".to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| "missing stdout".to_string())?;
     thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut buf);
-        let _ = out_tx.send(buf);
+        let mut limited = stdout.take((MAX_STDIO_OUTPUT_BYTES + 1) as u64);
+        let read_res = limited.read_to_end(&mut buf);
+        match read_res {
+            Ok(_) if buf.len() > MAX_STDIO_OUTPUT_BYTES => {
+                let _ = out_tx.send(Err(format!(
+                    "--tools stdout exceeded {MAX_STDIO_OUTPUT_BYTES} byte safety cap"
+                )));
+            }
+            Ok(_) => {
+                let _ = out_tx.send(Ok(buf));
+            }
+            Err(e) => {
+                let _ = out_tx.send(Err(format!("failed reading --tools stdout: {e}")));
+            }
+        }
     });
 
-    let Ok(stdout_bytes) = out_rx.recv_timeout(timeout) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("timed out reading --tools on {}", launch.display_command()));
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match out_rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err_msg)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = collect_stderr_snippet(stderr_handle);
+            return Err(err_msg);
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = collect_stderr_snippet(stderr_handle);
+            return Err(format!("timed out reading --tools on {}", launch.display_command()));
+        }
     };
-    let status = child.wait().map_err(|e| e.to_string())?;
+
+    let wait_deadline = deadline.max(Instant::now() + CHILD_EOF_GRACE);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= wait_deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = collect_stderr_snippet(stderr_handle);
+                    return Err(format!(
+                        "timed out waiting for --tools exit on {}",
+                        launch.display_command()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = collect_stderr_snippet(stderr_handle);
+                return Err(e.to_string());
+            }
+        }
+    };
+    let _ = collect_stderr_snippet(stderr_handle);
     if !status.success() {
         return Err("non-zero exit from --tools".to_string());
     }
@@ -1087,13 +1294,19 @@ fn build_downstream_extra_flags(
     if prefer_suite_offline_flag && suite.supports_offline_flag {
         extra_flags.push("--offline".to_string());
     }
-    // Downstream suites accept `--allow-mutating` (not `--dry-run-only`). For `DryRunPreview`,
-    // `call_tool` has ALREADY gated on `supports_dry_run_arg == true`, forced `dry_run = true`,
-    // and removed `confirm_destructive` so downstream policy gates can never escalate to mutation.
-    if matches!(exec_mode, ToolExecMode::DryRunPreview | ToolExecMode::ApprovedMutating)
-        && suite.supports_allow_mutating_flag
-    {
-        extra_flags.push("--allow-mutating".to_string());
+    if suite.supports_allow_mutating_flag {
+        match exec_mode {
+            ToolExecMode::ReadOnly => {}
+            ToolExecMode::DryRunPreview => {
+                // Prefer least-privilege `--dry-run-only` (`PolicyMode::DryRunOnly`);
+                // `call_tool` falls back to `--allow-mutating` only if a legacy suite binary
+                // rejects `--dry-run-only` as an unknown flag.
+                extra_flags.push("--dry-run-only".to_string());
+            }
+            ToolExecMode::ApprovedMutating => {
+                extra_flags.push("--allow-mutating".to_string());
+            }
+        }
     }
     extra_flags
 }
@@ -1264,8 +1477,7 @@ fn parse_raw_tool(spec: &SuiteSpec, raw: &Value) -> Option<IndexedTool> {
         .and_then(Value::as_object)
         .and_then(|p| p.get("dry_run"))
         .and_then(Value::as_object)
-        .map(|prop| prop.get("type").and_then(Value::as_str).is_none_or(|t| t == "boolean"))
-        .unwrap_or(false);
+        .is_some_and(|prop| prop.get("type").and_then(Value::as_str) == Some("boolean"));
     let (read_only, destructive) = infer_read_only(spec, &tool_name, raw);
     let keywords = extract_keywords(&tool_name, &description, spec.domain);
 
@@ -1303,10 +1515,10 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 .unwrap_or("")
                 .to_string();
             let read_only = item.get("readOnly").and_then(Value::as_bool).unwrap_or_else(|| {
-                if has_actions {
-                    true
-                } else if let Some(mutating) = item.get("mutatingAction").and_then(Value::as_bool) {
+                if let Some(mutating) = item.get("mutatingAction").and_then(Value::as_bool) {
                     !mutating
+                } else if has_actions {
+                    true
                 } else {
                     infer_read_only(spec, id, item).0
                 }
@@ -1422,6 +1634,39 @@ fn invoke_mcp_stdio_call(
         .stdout
         .take()
         .ok_or_else(|| StdioCallError::Other("missing child stdout".to_string()))?;
+    let stderr_handle = spawn_stderr_drain(child.stderr.take());
+
+    // Start bounded stdout reader BEFORE writing stdin so large arguments or eager stdout replies
+    // cannot deadlock OS pipe buffers.
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf = Vec::new();
+        let mut total_read = 0usize;
+        loop {
+            match read_bounded_line(&mut reader, &mut line_buf, &mut total_read, MAX_STDIO_OUTPUT_BYTES) {
+                Ok(false) => break,
+                Ok(true) => {
+                    let line = String::from_utf8_lossy(&line_buf);
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                        && val.get("id") == Some(&json!(2))
+                    {
+                        let _ = tx.send(Ok(val));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(Err("EOF before receiving JSON-RPC response id=2".to_string()));
+    });
 
     let init_req = json!({
         "jsonrpc": "2.0",
@@ -1448,39 +1693,17 @@ fn invoke_mcp_stdio_call(
     });
 
     let payload_lines = format!("{init_req}\n{notif}\n{call_req}\n");
-    if let Err(e) = stdin.write_all(payload_lines.as_bytes()).and_then(|_| stdin.flush()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(StdioCallError::Other(format!("stdin write failed: {e}")));
-    }
-    // Close stdin so single-session stdio servers exit cleanly after replying to id=2
-    drop(stdin);
-
-    let (tx, rx) = mpsc::channel();
+    // Write stdin asynchronously and close it so single-session stdio servers exit cleanly
+    // after replying to id=2, without blocking the caller if the child exits early or stalls.
     thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line_res in reader.lines() {
-            let Ok(line) = line_res else {
-                break;
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                && val.get("id") == Some(&json!(2))
-            {
-                let _ = tx.send(Ok(val));
-                return;
-            }
-        }
-        let _ = tx.send(Err("EOF before receiving JSON-RPC response id=2".to_string()));
+        let _ = stdin.write_all(payload_lines.as_bytes()).and_then(|_| stdin.flush());
+        drop(stdin);
     });
 
     match rx.recv_timeout(timeout) {
         Ok(Ok(resp)) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            reap_child_gracefully(&mut child, CHILD_EOF_GRACE);
+            let _ = collect_stderr_snippet(stderr_handle);
             if let Some(err_obj) = resp.get("error") {
                 let msg = err_obj
                     .get("message")
@@ -1501,13 +1724,18 @@ fn invoke_mcp_stdio_call(
             Ok(result)
         }
         Ok(Err(msg)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(StdioCallError::Other(msg))
+            reap_child_gracefully(&mut child, CHILD_EOF_GRACE);
+            let stderr_snip = collect_stderr_snippet(stderr_handle);
+            if stderr_snip.is_empty() {
+                Err(StdioCallError::Other(msg))
+            } else {
+                Err(StdioCallError::Other(format!("{msg} (stderr: {stderr_snip})")))
+            }
         }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = collect_stderr_snippet(stderr_handle);
             Err(StdioCallError::Timeout(timeout.as_millis() as u64))
         }
     }
@@ -1980,12 +2208,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_metadata_v2_tools_treats_tools_as_readonly_when_actions_present() {
+    fn parse_metadata_v2_tools_respects_mutating_action_even_when_actions_present() {
         let spec = &KNOWN_SUITES[1]; // net2rust
         let meta = json!({
             "tools": [
                 { "id": "sockets.ports", "title": "Active Ports", "mutatingAction": true },
                 { "id": "sockets.tcplog", "title": "TCP Log", "mutatingAction": false },
+                { "id": "sockets.unannotated", "title": "Unannotated Tool" },
                 { "id": "explicit.mut", "title": "Explicit RO False", "readOnly": false }
             ],
             "actions": [
@@ -1993,12 +2222,48 @@ mod tests {
             ]
         });
         let parsed = parse_metadata_v2_tools(spec, &meta);
-        assert_eq!(parsed.len(), 4);
-        assert!(parsed[0].read_only);
+        assert_eq!(parsed.len(), 5);
+        assert!(
+            !parsed[0].read_only,
+            "mutatingAction=true must be respected even when actions[] exists"
+        );
         assert!(parsed[1].read_only);
-        assert!(!parsed[2].read_only);
+        assert!(
+            parsed[2].read_only,
+            "unannotated tool defaults to RO when actions[] exists"
+        );
         assert!(!parsed[3].read_only);
-        assert!(!parsed[3].supports_dry_run_arg);
+        assert!(!parsed[4].read_only);
+        assert!(!parsed[4].supports_dry_run_arg);
+
+        // Strict dry_run schema type check: missing type or non-boolean type must NOT qualify
+        let loose_missing_type = parse_raw_tool(
+            spec,
+            &json!({
+                "name": "mut_a",
+                "inputSchema": { "type": "object", "properties": { "dry_run": {} } }
+            }),
+        )
+        .unwrap();
+        assert!(!loose_missing_type.supports_dry_run_arg);
+        let loose_array_type = parse_raw_tool(
+            spec,
+            &json!({
+                "name": "mut_b",
+                "inputSchema": { "type": "object", "properties": { "dry_run": { "type": ["string", "null"] } } }
+            }),
+        )
+        .unwrap();
+        assert!(!loose_array_type.supports_dry_run_arg);
+        let strict_bool = parse_raw_tool(
+            spec,
+            &json!({
+                "name": "mut_c",
+                "inputSchema": { "type": "object", "properties": { "dry_run": { "type": "boolean" } } }
+            }),
+        )
+        .unwrap();
+        assert!(strict_bool.supports_dry_run_arg);
     }
 
     #[test]
@@ -2098,12 +2363,61 @@ mod tests {
         assert_eq!(synth.payload["dry_run"], json!(true));
         assert!(synth.payload["planned_arguments"].get("confirm_destructive").is_none());
 
-        // ReadOnly downstream flag builder must never include --allow-mutating
+        // ReadOnly downstream flag builder must never include --allow-mutating or --dry-run-only;
+        // DryRunPreview prefers --dry-run-only; ApprovedMutating passes --allow-mutating.
         let sys_suite = cat.get_suite("sys2rust").unwrap();
-        assert!(
-            !build_downstream_extra_flags(sys_suite, false, ToolExecMode::ReadOnly)
-                .contains(&"--allow-mutating".to_string())
-        );
+        let ro_flags = build_downstream_extra_flags(sys_suite, false, ToolExecMode::ReadOnly);
+        assert!(!ro_flags.contains(&"--allow-mutating".to_string()));
+        assert!(!ro_flags.contains(&"--dry-run-only".to_string()));
+        let dry_flags = build_downstream_extra_flags(sys_suite, false, ToolExecMode::DryRunPreview);
+        assert!(dry_flags.contains(&"--dry-run-only".to_string()));
+        assert!(!dry_flags.contains(&"--allow-mutating".to_string()));
+        let mut_flags = build_downstream_extra_flags(sys_suite, false, ToolExecMode::ApprovedMutating);
+        assert!(mut_flags.contains(&"--allow-mutating".to_string()));
+    }
+
+    #[test]
+    fn stdio_subprocess_drains_large_stderr_without_deadlock() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let script = tmp.path().join("chatty_mcp.py");
+            // Writes 200 KiB to stderr (exceeding 64 KiB Linux pipe buffer) before answering id=2
+            fs::write(
+                &script,
+                r#"#!/usr/bin/env python3
+import json, sys
+sys.stderr.write("X" * 200000 + "\n")
+sys.stderr.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("id") == 2:
+        resp = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "{\"ok\":true}"}], "isError": False}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#,
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&script, perms).unwrap();
+            if let Some(py) = find_on_path("python3") {
+                let launch = McpLaunchSpec {
+                    program: py,
+                    prefix_args: vec![script.display().to_string()],
+                };
+                let res = invoke_mcp_stdio_call(&launch, &[], "demo", &json!({}), Duration::from_secs(5))
+                    .unwrap_or_else(|e| match e {
+                        StdioCallError::Timeout(ms) => panic!("deadlocked on stderr after {ms}ms"),
+                        StdioCallError::Other(m) => panic!("unexpected error: {m}"),
+                    });
+                assert_eq!(res["ok"], json!(true));
+            }
+        }
     }
 
     #[test]

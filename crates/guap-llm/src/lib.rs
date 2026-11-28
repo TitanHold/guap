@@ -6,11 +6,12 @@
 
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,22 @@ use thiserror::Error;
 
 pub const DEFAULT_LLAMA_ENDPOINT: &str = "http://127.0.0.1:9931/v1/chat/completions";
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOOL_OUTPUT_BYTES: usize = 8 * 1024;
+const MAX_LLAMA_STDERR_BYTES: usize = 16 * 1024;
+const IO_POLL_SLICE: Duration = Duration::from_millis(250);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Signal in-flight local LLM requests and ephemeral `llama-server` startup loops to abort
+/// cooperatively so Rust destructors (`Drop`) reap child processes cleanly.
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Returns `true` if cooperative shutdown has been requested (e.g., via Ctrl-C).
+pub fn is_shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -39,6 +56,9 @@ pub enum LlmError {
 
     #[error("malformed response from local llama-server: {0}")]
     MalformedResponse(String),
+
+    #[error("interrupted by shutdown signal")]
+    Interrupted,
 }
 
 #[derive(Debug, Clone)]
@@ -159,8 +179,11 @@ fn parse_loopback_http_url(raw: &str) -> Result<ParsedLoopbackUrl, LlmError> {
 }
 
 fn derive_models_url(chat_endpoint: &str) -> String {
-    let base = chat_endpoint.trim().trim_end_matches('/');
+    let without_query = chat_endpoint.trim().split('?').next().unwrap_or("");
+    let base = without_query.trim_end_matches('/');
     if let Some(prefix) = base.strip_suffix("/chat/completions") {
+        format!("{prefix}/models")
+    } else if let Some(prefix) = base.strip_suffix("/completions") {
         format!("{prefix}/models")
     } else if base.ends_with("/v1/models") {
         base.to_string()
@@ -179,6 +202,47 @@ fn format_host_header(url: &ParsedLoopbackUrl) -> String {
     }
 }
 
+fn write_all_with_deadline(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    deadline: Instant,
+    addr_spec: &str,
+) -> Result<(), LlmError> {
+    while !buf.is_empty() {
+        if is_shutdown_requested() {
+            return Err(LlmError::Interrupted);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LlmError::Unreachable(
+                addr_spec.to_string(),
+                "HTTP write timed out".to_string(),
+            ));
+        }
+        let _ = stream.set_write_timeout(Some(remaining.min(IO_POLL_SLICE)));
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(LlmError::Unreachable(
+                    addr_spec.to_string(),
+                    "connection closed while writing request".to_string(),
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    return Err(LlmError::Unreachable(
+                        addr_spec.to_string(),
+                        "HTTP write timed out".to_string(),
+                    ));
+                }
+            }
+            Err(e) => return Err(LlmError::Unreachable(addr_spec.to_string(), e.to_string())),
+        }
+    }
+    Ok(())
+}
+
 fn http_request(
     method: &str,
     url: &ParsedLoopbackUrl,
@@ -188,6 +252,11 @@ fn http_request(
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(LlmError::InvalidEndpoint(format!("invalid HTTP method '{method}'")));
     }
+    if is_shutdown_requested() {
+        return Err(LlmError::Interrupted);
+    }
+
+    let deadline = Instant::now() + timeout;
     let addr_spec = format_host_header(url);
 
     let addrs: Vec<SocketAddr> = addr_spec
@@ -195,15 +264,37 @@ fn http_request(
         .map_err(|e| LlmError::Unreachable(addr_spec.clone(), e.to_string()))?
         .filter(|a| a.ip().is_loopback())
         .collect();
-    let target = addrs
-        .first()
-        .copied()
-        .ok_or_else(|| LlmError::NonLoopbackEndpoint(addr_spec.clone()))?;
+    if addrs.is_empty() {
+        return Err(LlmError::NonLoopbackEndpoint(addr_spec));
+    }
 
-    let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(3).min(timeout))
-        .map_err(|e| LlmError::Unreachable(addr_spec.clone(), e.to_string()))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    // Try every verified loopback address so dual-stack `localhost` (`::1` + `127.0.0.1`)
+    // connects regardless of which loopback family `llama-server` bound to.
+    let per_addr_cap = Duration::from_secs(3).min(timeout);
+    let mut last_connect_err: Option<std::io::Error> = None;
+    let mut connected_stream: Option<TcpStream> = None;
+    for target in &addrs {
+        if is_shutdown_requested() {
+            return Err(LlmError::Interrupted);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(target, per_addr_cap.min(remaining)) {
+            Ok(s) => {
+                connected_stream = Some(s);
+                break;
+            }
+            Err(e) => last_connect_err = Some(e),
+        }
+    }
+    let mut stream = connected_stream.ok_or_else(|| {
+        let detail = last_connect_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "connection timed out".to_string());
+        LlmError::Unreachable(addr_spec.clone(), detail)
+    })?;
 
     let payload = body.unwrap_or(&[]);
     let host_header = format_host_header(url);
@@ -220,22 +311,25 @@ fn http_request(
         )
     };
 
-    stream
-        .write_all(req_head.as_bytes())
-        .and_then(|_| {
-            if !payload.is_empty() {
-                stream.write_all(payload)
-            } else {
-                Ok(())
-            }
-        })
-        .and_then(|_| stream.flush())
-        .map_err(|e| LlmError::Unreachable(addr_spec.clone(), e.to_string()))?;
+    write_all_with_deadline(&mut stream, req_head.as_bytes(), deadline, &addr_spec)?;
+    if !payload.is_empty() {
+        write_all_with_deadline(&mut stream, payload, deadline, &addr_spec)?;
+    }
+    let _ = stream.flush();
 
     let mut raw = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut headers_parsed = false;
     let mut expected_total: Option<usize> = None;
     loop {
+        if is_shutdown_requested() {
+            return Err(LlmError::Interrupted);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(LlmError::Unreachable(addr_spec, "HTTP read timed out".to_string()));
+        }
+        let _ = stream.set_read_timeout(Some(remaining.min(IO_POLL_SLICE)));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -245,18 +339,41 @@ fn http_request(
                         "HTTP response exceeded 32 MiB safety limit".to_string(),
                     ));
                 }
-                if expected_total.is_none()
-                    && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                {
+                if !headers_parsed && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    headers_parsed = true;
                     let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-                    for line in hdr_str.lines() {
+                    let mut is_chunked = false;
+                    let mut content_length: Option<usize> = None;
+                    for line in hdr_str.lines().skip(1) {
                         let lower = line.to_ascii_lowercase();
-                        if let Some(rest) = lower.strip_prefix("content-length:")
-                            && let Ok(cl) = rest.trim().parse::<usize>()
-                        {
-                            expected_total = Some(hdr_end + 4 + cl);
-                            break;
+                        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+                            is_chunked = true;
+                        } else if let Some(rest) = lower.strip_prefix("content-length:") {
+                            let parsed_cl = rest.trim().parse::<usize>().map_err(|_| {
+                                LlmError::MalformedResponse(format!("invalid Content-Length header '{}'", rest.trim()))
+                            })?;
+                            if let Some(prev) = content_length
+                                && prev != parsed_cl
+                            {
+                                return Err(LlmError::MalformedResponse(
+                                    "conflicting Content-Length headers".to_string(),
+                                ));
+                            }
+                            content_length = Some(parsed_cl);
                         }
+                    }
+                    // RFC 9112 §6.3: Transfer-Encoding: chunked overrides Content-Length.
+                    if !is_chunked && let Some(cl) = content_length {
+                        let total = hdr_end
+                            .checked_add(4)
+                            .and_then(|v| v.checked_add(cl))
+                            .ok_or_else(|| LlmError::MalformedResponse("Content-Length overflow".to_string()))?;
+                        if total > MAX_HTTP_RESPONSE_BYTES {
+                            return Err(LlmError::MalformedResponse(
+                                "HTTP Content-Length exceeded 32 MiB safety limit".to_string(),
+                            ));
+                        }
+                        expected_total = Some(total);
                     }
                 }
                 if let Some(total) = expected_total
@@ -264,6 +381,18 @@ fn http_request(
                 {
                     raw.truncate(total);
                     break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if let Some(total) = expected_total
+                    && raw.len() >= total
+                {
+                    raw.truncate(total);
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(LlmError::Unreachable(addr_spec, "HTTP read timed out".to_string()));
                 }
             }
             Err(e) => {
@@ -276,6 +405,15 @@ fn http_request(
                 return Err(LlmError::Unreachable(addr_spec, e.to_string()));
             }
         }
+    }
+
+    if let Some(total) = expected_total
+        && raw.len() < total
+    {
+        return Err(LlmError::MalformedResponse(format!(
+            "truncated HTTP response body: expected {total} total bytes, received {}",
+            raw.len()
+        )));
     }
 
     parse_http_response(&raw)
@@ -314,23 +452,47 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), LlmError> {
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, LlmError> {
     let mut out = Vec::new();
+    let mut saw_terminator = false;
     while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
         let len_str = String::from_utf8_lossy(&input[..crlf]);
         let hex_part = len_str.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err(LlmError::MalformedResponse("empty chunk size".to_string()));
+        }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| LlmError::MalformedResponse(format!("invalid chunk size '{hex_part}'")))?;
         input = &input[crlf + 2..];
         if chunk_len == 0 {
+            saw_terminator = true;
             break;
         }
-        if input.len() < chunk_len {
+        if out
+            .len()
+            .checked_add(chunk_len)
+            .is_none_or(|n| n > MAX_HTTP_RESPONSE_BYTES)
+        {
+            return Err(LlmError::MalformedResponse(
+                "chunked body exceeded 32 MiB safety limit".to_string(),
+            ));
+        }
+        let needed = chunk_len
+            .checked_add(2)
+            .ok_or_else(|| LlmError::MalformedResponse("chunk size overflow".to_string()))?;
+        if input.len() < needed {
             return Err(LlmError::MalformedResponse("truncated chunked body".to_string()));
         }
-        out.extend_from_slice(&input[..chunk_len]);
-        input = &input[chunk_len..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
+        if &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err(LlmError::MalformedResponse(
+                "missing CRLF terminator after chunk payload".to_string(),
+            ));
         }
+        out.extend_from_slice(&input[..chunk_len]);
+        input = &input[needed..];
+    }
+    if !saw_terminator {
+        return Err(LlmError::MalformedResponse(
+            "truncated chunked body: missing terminal 0-length chunk".to_string(),
+        ));
     }
     Ok(out)
 }
@@ -476,7 +638,7 @@ fn start_ephemeral_bundled_llama(
         .unwrap_or(19931);
     let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
 
-    let child = Command::new(&spec.server_bin)
+    let mut child = Command::new(&spec.server_bin)
         .args([
             "--host",
             "127.0.0.1",
@@ -490,26 +652,114 @@ fn start_ephemeral_bundled_llama(
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| LlmError::Unreachable(endpoint.clone(), format!("failed spawning bundled llama-server: {e}")))?;
 
-    let guard = BundledLlamaGuard {
+    let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        let capture = Arc::clone(&stderr_buf);
+        thread::spawn(move || {
+            let mut tmp = [0u8; 2048];
+            loop {
+                match pipe.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = capture.lock().unwrap_or_else(|p| p.into_inner());
+                        if guard.len() < MAX_LLAMA_STDERR_BYTES {
+                            let avail = MAX_LLAMA_STDERR_BYTES - guard.len();
+                            guard.extend_from_slice(&tmp[..n.min(avail)]);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+    });
+
+    let mut guard = BundledLlamaGuard {
         child,
         endpoint: endpoint.clone(),
     };
     let deadline = Instant::now() + ready_timeout;
     while Instant::now() < deadline {
+        if is_shutdown_requested() {
+            return Err(LlmError::Interrupted);
+        }
+        if let Ok(Some(status)) = guard.child.try_wait() {
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            let err_bytes = stderr_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            let stderr_text = String::from_utf8_lossy(&err_bytes).trim().to_string();
+            let detail = if stderr_text.is_empty() {
+                format!("bundled llama-server exited early with {status}")
+            } else {
+                format!("bundled llama-server exited early with {status}: {stderr_text}")
+            };
+            return Err(LlmError::Unreachable(endpoint, detail));
+        }
         let probe = probe_local_llama_server(&guard.endpoint, Duration::from_millis(800));
         if probe.reachable {
             return Ok(guard);
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(150));
     }
-    Err(LlmError::Unreachable(
-        endpoint,
-        "bundled llama-server did not become ready within timeout".to_string(),
-    ))
+
+    drop(guard);
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    let err_bytes = stderr_buf.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let stderr_text = String::from_utf8_lossy(&err_bytes).trim().to_string();
+    let detail = if stderr_text.is_empty() {
+        "bundled llama-server did not become ready within timeout".to_string()
+    } else {
+        format!("bundled llama-server did not become ready within timeout (stderr: {stderr_text})")
+    };
+    Err(LlmError::Unreachable(endpoint, detail))
+}
+
+fn bound_tool_output_json(val: &Value, max_bytes: usize) -> String {
+    let serialized = serde_json::to_string(val).unwrap_or_default();
+    if serialized.len() <= max_bytes {
+        return serialized;
+    }
+    // Leave headroom for the wrapper JSON object so the final tool message fits <= max_bytes.
+    let excerpt_budget = max_bytes.saturating_sub(128).max(64);
+    let mut end = serialized.len().min(excerpt_budget);
+    while end > 0 && !serialized.is_char_boundary(end) {
+        end -= 1;
+    }
+    json!({
+        "truncated": true,
+        "original_bytes": serialized.len(),
+        "excerpt": &serialized[..end],
+    })
+    .to_string()
+}
+
+fn parse_tool_call_arguments(raw_args: Value) -> Result<Value, String> {
+    match raw_args {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(json!({}))
+            } else {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v @ Value::Object(_)) => Ok(v),
+                    Ok(_) => Err("tool call arguments JSON must decode to an object".to_string()),
+                    Err(e) => Err(format!("malformed tool call arguments JSON: {e}")),
+                }
+            }
+        }
+        Value::Object(_) => Ok(raw_args),
+        Value::Null => Ok(json!({})),
+        other => Err(format!(
+            "tool call arguments must be a JSON object or string, got {other}"
+        )),
+    }
 }
 
 pub struct LocalAdminAgent {
@@ -567,6 +817,9 @@ impl LocalAdminAgent {
         let max_steps = self.config.max_steps.clamp(1, 12);
 
         for step in 1..=max_steps {
+            if is_shutdown_requested() {
+                return Err(LlmError::Interrupted);
+            }
             let mut req_body = json!({
                 "model": resolved_model,
                 "messages": messages,
@@ -629,21 +882,23 @@ impl LocalAdminAgent {
                 let fn_obj = tc.get("function").cloned().unwrap_or(Value::Null);
                 let fn_name = fn_obj.get("name").and_then(Value::as_str).unwrap_or("").to_string();
                 let raw_args = fn_obj.get("arguments").cloned().unwrap_or_else(|| json!("{}"));
-                let parsed_args = match raw_args {
-                    Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or_else(|_| json!({})),
-                    Value::Object(_) => raw_args,
-                    _ => json!({}),
-                };
 
-                let (succeeded, tool_output) = match self.mcp.dispatch(&fn_name, &parsed_args) {
-                    Ok(val) => (true, val),
-                    Err(rpc_err) => (false, json!({ "error": rpc_err.message, "code": rpc_err.code })),
+                let (succeeded, recorded_args, tool_output) = match parse_tool_call_arguments(raw_args) {
+                    Ok(parsed_args) => match self.mcp.dispatch(&fn_name, &parsed_args) {
+                        Ok(val) => (true, parsed_args, val),
+                        Err(rpc_err) => (
+                            false,
+                            parsed_args,
+                            json!({ "error": rpc_err.message, "code": rpc_err.code }),
+                        ),
+                    },
+                    Err(parse_err) => (false, Value::Null, json!({ "error": parse_err, "code": -32602 })),
                 };
 
                 traces.push(ToolCallTrace {
                     step,
                     tool_name: fn_name.clone(),
-                    arguments: parsed_args,
+                    arguments: recorded_args,
                     succeeded,
                 });
 
@@ -651,7 +906,7 @@ impl LocalAdminAgent {
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": fn_name,
-                    "content": serde_json::to_string(&tool_output).unwrap_or_default(),
+                    "content": bound_tool_output_json(&tool_output, MAX_TOOL_OUTPUT_BYTES),
                 }));
             }
         }
@@ -990,5 +1245,127 @@ mod tests {
         assert!(result.tool_calls[0].succeeded);
         assert_eq!(result.pending_approval_cards, 1);
         assert!(result.answer.contains("Approval Card"));
+    }
+
+    #[test]
+    fn http_client_guards_overflow_chunked_truncation_deadlines_and_tool_bounds() {
+        // 1. Chunked decoder rejects truncated stream missing terminal 0\r\n, accepts valid stream
+        assert!(decode_chunked_body(b"5\r\nhello\r\n").is_err());
+        assert!(decode_chunked_body(b"5\r\nhello").is_err());
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+
+        // 2. Content-Length overflow (usize::MAX) and oversized Content-Length are rejected without panic
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    drain_http_request(&mut s);
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            let url = parse_loopback_http_url(&format!("http://127.0.0.1:{port}/v1/models")).unwrap();
+            let err = http_request("GET", &url, None, Duration::from_secs(2)).expect_err("must reject overflow");
+            assert!(matches!(err, LlmError::MalformedResponse(_)));
+            h.join().unwrap();
+        }
+
+        // 3. Transfer-Encoding: chunked overrides Content-Length
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    drain_http_request(&mut s);
+                    let body = br#"{"data":[{"id":1}]}"#;
+                    let chunked = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        body.len(),
+                        std::str::from_utf8(body).unwrap()
+                    );
+                    let _ = s.write_all(chunked.as_bytes());
+                }
+            });
+            let url = parse_loopback_http_url(&format!("http://localhost:{port}/v1/models")).unwrap();
+            let (status, body) = http_request("GET", &url, None, Duration::from_secs(2)).unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body, br#"{"data":[{"id":1}]}"#);
+            h.join().unwrap();
+        }
+
+        // 4. Overall deadline bounds slow-drip server
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    drain_http_request(&mut s);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+                    for _ in 0..12 {
+                        if s.write_all(b"a").is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+            });
+            let url = parse_loopback_http_url(&format!("http://127.0.0.1:{port}/v1/models")).unwrap();
+            let started = Instant::now();
+            let err = http_request("GET", &url, None, Duration::from_millis(450))
+                .expect_err("slow-drip response must exceed overall deadline");
+            assert!(matches!(err, LlmError::Unreachable(_, _)));
+            assert!(started.elapsed() < Duration::from_secs(2));
+            h.join().unwrap();
+        }
+
+        // 5. Malformed tool-call JSON is rejected instead of coerced to {}
+        assert!(parse_tool_call_arguments(json!("{not valid json")).is_err());
+        assert!(parse_tool_call_arguments(json!("[1, 2, 3]")).is_err());
+        assert_eq!(parse_tool_call_arguments(json!("{\"a\":1}")).unwrap(), json!({"a": 1}));
+
+        // 6. Oversized tool outputs are bounded strictly by UTF-8 bytes
+        let huge = json!({ "blob": "🚀".repeat(5000) });
+        let bounded = bound_tool_output_json(&huge, 512);
+        assert!(bounded.len() <= 512, "bounded tool output was {} bytes", bounded.len());
+        let parsed: Value = serde_json::from_str(&bounded).unwrap();
+        assert_eq!(parsed["truncated"], json!(true));
+    }
+
+    #[test]
+    fn start_ephemeral_bundled_llama_fails_fast_on_early_exit_with_stderr() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_srv = tmp.path().join("fake-llama-server");
+            fs::write(&fake_srv, "#!/bin/sh\necho 'missing model weights' >&2\nexit 42\n").unwrap();
+            let mut perms = fs::metadata(&fake_srv).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_srv, perms).unwrap();
+            let gguf = tmp.path().join("fake.gguf");
+            fs::write(&gguf, b"gguf").unwrap();
+
+            let spec = BundledLlamaSpec {
+                server_bin: fake_srv,
+                model_gguf: gguf,
+            };
+            let t0 = Instant::now();
+            let err = start_ephemeral_bundled_llama(&spec, Duration::from_secs(30))
+                .err()
+                .expect("early exit must fail immediately");
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "took too long: {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                err.to_string().contains("missing model weights"),
+                "stderr should be captured in error: {err}"
+            );
+        }
     }
 }

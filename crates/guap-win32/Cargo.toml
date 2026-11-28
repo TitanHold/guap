@@ -6,6 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
 description = "Native zero-GPU Win32 workstation console for the GUAP Flagship Appliance via guap-gui-win32 and WinSafe"
 
 [[bin]]
@@ -22,11 +26,6 @@ guap-gui-win32.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-winsafe.workspace = true
-windows.workspace = true
-arboard.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource.workspace = true

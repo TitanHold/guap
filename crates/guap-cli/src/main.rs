@@ -3,18 +3,22 @@
 mod bundle;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use guap_catalog::{CatalogConfig, CatalogMode, SuiteCatalog};
 use guap_export::{ExportFormat, ExportOptions, export_table};
 use guap_llm::{DEFAULT_LLAMA_ENDPOINT, LlmClientConfig, LocalAdminAgent, probe_local_llama_server};
-use guap_router::{RouterConfig, RouterEngine};
+use guap_router::{JobProfileStep, RouterConfig, RouterEngine};
 use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine};
-use guap_table::TableQuery;
+use guap_table::{CellValue, Row, TableData, TableQuery};
 use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -70,9 +74,9 @@ pub enum Commands {
         /// Show only read-only tools
         #[arg(long)]
         readonly: bool,
-        /// Maximum results when searching (1..=10)
-        #[arg(long, default_value_t = 5)]
-        limit: usize,
+        /// Maximum results (defaults to 5 when searching, 50 when browsing)
+        #[arg(long)]
+        limit: Option<usize>,
         /// Emit JSON output including inputSchema
         #[arg(long)]
         json: bool,
@@ -123,8 +127,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: JobCommand,
     },
-    /// View the append-only SHA-256/512 Merkle custody audit ledger
+    /// View or cryptographically verify the append-only SHA-256/512 Merkle custody audit ledger
     Custody {
+        #[command(subcommand)]
+        action: Option<CustodyCommand>,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -254,8 +261,41 @@ pub enum JobCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect full definition and steps of a Job Profile
+    Inspect {
+        profile_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stage a new unapproved deterministic Job Profile (requires human approval before execution)
+    Stage {
+        profile_id: String,
+        /// Human-readable display name
+        #[arg(long)]
+        name: Option<String>,
+        /// Schedule hint (e.g. 'SUN 09:00', 'DAILY 02:00', 'MANUAL')
+        #[arg(long, default_value = "MANUAL")]
+        schedule: String,
+        /// Canonical runbook ID to execute
+        #[arg(long, default_value = "health_and_security_posture")]
+        runbook_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Approve a staged Job Profile for deterministic execution
     Approve {
+        profile_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Enable an approved deterministic Job Profile
+    Enable {
+        profile_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disable a deterministic Job Profile without deleting it
+    Disable {
         profile_id: String,
         #[arg(long)]
         json: bool,
@@ -263,6 +303,20 @@ pub enum JobCommand {
     /// Execute an approved deterministic Job Profile without invoking an LLM
     Run {
         profile_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CustodyCommand {
+    /// List recorded custody audit ledger entries
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cryptographically verify the entire custody_log hash chain
+    Verify {
         #[arg(long)]
         json: bool,
     },
@@ -301,13 +355,35 @@ fn build_stack(cli: &Cli) -> anyhow::Result<Arc<RouterEngine>> {
     Ok(Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?))
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let _ = ctrlc::set_handler(|| {
-        std::process::exit(130);
+        let already = SHUTDOWN_REQUESTED.swap(true, Ordering::SeqCst);
+        guap_llm::request_shutdown();
+        if already {
+            // Second Ctrl-C forces immediate exit if blocked on non-interruptible I/O.
+            std::process::exit(130);
+        }
     });
     let cli = Cli::parse();
     init_tracing();
-    run_cli(&cli)
+    match run_cli(&cli) {
+        Ok(()) => {
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                ExitCode::from(130)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => {
+            if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+                eprintln!("interrupted: {err:#}");
+                ExitCode::from(130)
+            } else {
+                eprintln!("Error: {err:#}");
+                ExitCode::from(1)
+            }
+        }
+    }
 }
 
 pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
@@ -418,9 +494,11 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             json: as_json,
         } => {
             if let Some(q) = search {
-                let matches = router
-                    .catalog()
-                    .search_tools(q, domain.as_deref(), suite.as_deref(), *readonly, *limit);
+                let effective_limit = limit.unwrap_or(5);
+                let matches =
+                    router
+                        .catalog()
+                        .search_tools(q, domain.as_deref(), suite.as_deref(), *readonly, effective_limit);
                 if *as_json {
                     println!("{}", serde_json::to_string_pretty(&matches)?);
                 } else {
@@ -430,11 +508,55 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     }
                 }
             } else {
+                let effective_limit = limit.unwrap_or(50);
+                let filtered: Vec<_> = router
+                    .catalog()
+                    .tools()
+                    .iter()
+                    .filter(|t| !*readonly || t.read_only)
+                    .filter(|t| {
+                        domain
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|d| !d.is_empty())
+                            .is_none_or(|d| t.domain.eq_ignore_ascii_case(d))
+                    })
+                    .filter(|t| {
+                        suite
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|s| t.suite_id.eq_ignore_ascii_case(s) || t.portal.eq_ignore_ascii_case(s))
+                    })
+                    .take(effective_limit)
+                    .collect();
                 let providers = SuiteCatalog::table_providers(Arc::clone(router.catalog()));
-                let data = providers[1].query(&TableQuery {
-                    limit: Some(50),
-                    ..TableQuery::default()
-                })?;
+                let schema = providers[1].schema();
+                let rows: Vec<Row> = filtered
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let access = if t.read_only { "read_only" } else { "approval_required" };
+                        Row::new(
+                            (i + 1) as u64,
+                            vec![
+                                CellValue::Text(t.qualified_id.clone()),
+                                CellValue::Text(t.suite_id.clone()),
+                                CellValue::Text(t.domain.clone()),
+                                CellValue::Text(access.to_string()),
+                                CellValue::Bool(t.supports_dry_run_arg),
+                                CellValue::Text(t.description.clone()),
+                            ],
+                        )
+                        .with_detail_json(serde_json::to_value(t).unwrap_or(Value::Null))
+                    })
+                    .collect();
+                let total_rows = rows.len();
+                let data = TableData {
+                    schema,
+                    rows,
+                    total_rows,
+                };
                 let fmt = if *as_json {
                     ExportFormat::Json
                 } else {
@@ -489,6 +611,7 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 };
                 let target_dir = out_dir.clone().unwrap_or_else(|| router.reports_dir());
                 let report = router.execute_runbook_with_custody(runbook_id, Some(&target_dir), fmt, "guap-cli")?;
+                router.verify_custody_chain()?;
                 if fmt == ExportFormat::Json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -554,14 +677,49 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 } else {
                     for j in jobs {
                         println!(
-                            "{:<24} [approved={:<5}] {:<12} — {}",
-                            j.profile_id, j.approved, j.schedule_hint, j.name
+                            "{:<24} [approved={:<5} enabled={:<5}] {:<12} — {}",
+                            j.profile_id, j.approved, j.enabled, j.schedule_hint, j.name
                         );
                     }
                 }
             }
+            JobCommand::Inspect { profile_id, json: _ } => {
+                let job = router.get_job_profile(profile_id)?;
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            }
+            JobCommand::Stage {
+                profile_id,
+                name,
+                schedule,
+                runbook_id,
+                json: as_json,
+            } => {
+                let display_name = name.as_deref().unwrap_or(profile_id);
+                let staged = router.stage_job_profile(
+                    profile_id,
+                    display_name,
+                    schedule,
+                    vec![JobProfileStep {
+                        kind: "runbook".to_string(),
+                        target: runbook_id.clone(),
+                        arguments: json!({}),
+                    }],
+                )?;
+                println!("{}", serde_json::to_string_pretty(&staged)?);
+                if !*as_json {
+                    println!("\nTo approve for execution: guap job approve {}", staged.profile_id);
+                }
+            }
             JobCommand::Approve { profile_id, json: _ } => {
-                let job = router.approve_job_profile(profile_id)?;
+                let job = router.approve_job_profile_as(profile_id, "cli-operator")?;
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            }
+            JobCommand::Enable { profile_id, json: _ } => {
+                let job = router.set_job_profile_enabled(profile_id, true, "cli-operator")?;
+                println!("{}", serde_json::to_string_pretty(&job)?);
+            }
+            JobCommand::Disable { profile_id, json: _ } => {
+                let job = router.set_job_profile_enabled(profile_id, false, "cli-operator")?;
                 println!("{}", serde_json::to_string_pretty(&job)?);
             }
             JobCommand::Run { profile_id, json: _ } => {
@@ -569,25 +727,65 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
         },
-        Commands::Custody { json: as_json } => {
-            let entries = router.list_custody_entries()?;
-            if *as_json {
-                println!("{}", serde_json::to_string_pretty(&entries)?);
-            } else if entries.is_empty() {
-                println!("Custody ledger is currently empty.");
-            } else {
-                for e in entries {
-                    println!(
-                        "{:<16} {} {:<18} {:<30} sha256:{}...",
-                        e.receipt_id,
-                        e.recorded_at,
-                        e.operation,
-                        e.target_id,
-                        &e.merkle_sha256[..16.min(e.merkle_sha256.len())]
-                    );
+        Commands::Custody { action, json: top_json } => match action {
+            None | Some(CustodyCommand::List { .. }) => {
+                let as_json = *top_json || matches!(action, Some(CustodyCommand::List { json: true }));
+                let entries = router.list_custody_entries()?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else if entries.is_empty() {
+                    println!("Custody ledger is currently empty.");
+                } else {
+                    for e in entries {
+                        println!(
+                            "{:<16} {} {:<18} {:<30} sha256:{}...",
+                            e.receipt_id,
+                            e.recorded_at,
+                            e.operation,
+                            e.target_id,
+                            &e.merkle_sha256[..16.min(e.merkle_sha256.len())]
+                        );
+                    }
                 }
             }
-        }
+            Some(CustodyCommand::Verify { json: sub_json }) => {
+                let as_json = *top_json || *sub_json;
+                let entries = router.list_custody_entries()?;
+                let verify_res = router.verify_custody_chain();
+                match verify_res {
+                    Ok(()) => {
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "verified": true,
+                                    "entries_checked": entries.len(),
+                                }))?
+                            );
+                        } else {
+                            println!(
+                                "Custody chain VERIFIED ({} ledger entr{} intact).",
+                                entries.len(),
+                                if entries.len() == 1 { "y" } else { "ies" }
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "verified": false,
+                                    "entries_checked": entries.len(),
+                                    "error": err.to_string(),
+                                }))?
+                            );
+                        }
+                        anyhow::bail!("custody chain verification FAILED: {err}");
+                    }
+                }
+            }
+        },
         Commands::Ask {
             question,
             endpoint,
@@ -637,6 +835,7 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 include_cuda,
                 json: as_json,
             } => {
+                router.verify_custody_chain()?;
                 let summary = bundle::create_portable_bundle(
                     router.catalog(),
                     out,
@@ -817,5 +1016,123 @@ mod tests {
         assert_eq!(entries[0].target_id, "storage_and_backup_audit");
         assert_eq!(entries[0].prev_receipt_hash, entries[1].entry_hash);
         router.verify_custody_chain().unwrap();
+
+        // `guap custody verify --json` succeeds on intact chain
+        let verify_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "custody",
+            "verify",
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&verify_cli).unwrap();
+    }
+
+    #[test]
+    fn cli_tools_filters_without_search_and_job_lifecycle_subcommands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_str = tmp.path().display().to_string();
+
+        // `guap tools` with filters and NO `--search`
+        let tools_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "tools",
+            "--suite",
+            "fs2rust",
+            "--readonly",
+            "--limit",
+            "2",
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&tools_cli).unwrap();
+
+        // Full job lifecycle: stage -> inspect -> approve -> disable -> enable -> run
+        for argv in [
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "job",
+                "stage",
+                "cli_custom_job",
+                "--name",
+                "CLI Custom Audit",
+                "--schedule",
+                "DAILY 04:00",
+                "--runbook-id",
+                "health_and_security_posture",
+                "--json",
+            ],
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "job",
+                "inspect",
+                "cli_custom_job",
+                "--json",
+            ],
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "job",
+                "approve",
+                "cli_custom_job",
+                "--json",
+            ],
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "job",
+                "disable",
+                "cli_custom_job",
+                "--json",
+            ],
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "job",
+                "enable",
+                "cli_custom_job",
+                "--json",
+            ],
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "job",
+                "run",
+                "cli_custom_job",
+                "--json",
+            ],
+            vec![
+                "guap",
+                "--offline",
+                "--state-dir",
+                &state_str,
+                "custody",
+                "verify",
+                "--json",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            run_cli(&cli).unwrap();
+        }
     }
 }

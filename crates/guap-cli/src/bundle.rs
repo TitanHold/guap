@@ -1,15 +1,18 @@
 use std::collections::BTreeSet;
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
 use guap_catalog::{KNOWN_SUITES, SuiteCatalog};
 use guap_export::{
     CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
-    hash_file_streaming, verify_custody_manifest, write_custody_manifest_json,
+    verify_custody_manifest_strict, write_custody_manifest_json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256, Sha512};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleSummary {
@@ -40,21 +43,140 @@ fn exe_name(base: &str) -> String {
     }
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "aarch64", target_arch = "arm")
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x10000;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x20000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("refusing to follow symlink {}", path.display()),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("path is not a regular file: {}", path.display()),
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("opened descriptor is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hash_file_streaming_nofollow(path: &Path) -> std::io::Result<(u64, String, String)> {
+    let mut file = open_regular_file_nofollow(path)?;
+    let mut hasher_256 = Sha256::new();
+    let mut hasher_512 = Sha512::new();
+    let mut buf = [0u8; 65_536];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        total_bytes = total_bytes.saturating_add(read as u64);
+        hasher_256.update(&buf[..read]);
+        hasher_512.update(&buf[..read]);
+    }
+
+    Ok((
+        total_bytes,
+        encode_hex_lower(&hasher_256.finalize()),
+        encode_hex_lower(&hasher_512.finalize()),
+    ))
+}
+
+fn is_shared_library_name(lower: &str) -> bool {
+    if lower.ends_with(".dll") || lower.ends_with(".so") || lower.ends_with(".dylib") {
+        return true;
+    }
+    if let Some((_, suffix)) = lower.split_once(".so.") {
+        return !suffix.is_empty()
+            && suffix
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    }
+    false
+}
+
 fn is_companion_llama_lib(file_name: &str, include_cuda: bool) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    let is_shared = lower.ends_with(".dll") || lower.ends_with(".so") || lower.ends_with(".dylib");
-    if !is_shared {
+    if !is_shared_library_name(&lower) {
         return false;
     }
-    if lower.starts_with("ggml-cuda") {
+    if lower.starts_with("ggml-cuda") || lower.starts_with("libggml-cuda") {
         return include_cuda;
     }
     lower.starts_with("ggml")
+        || lower.starts_with("libggml")
         || lower == "llama.dll"
         || lower.starts_with("libllama")
         || lower.starts_with("llama-common")
         || lower.starts_with("llama-server-impl")
         || lower.starts_with("mtmd")
+        || lower.starts_with("libmtmd")
         || lower.starts_with("libomp")
         || lower.starts_with("vcomp")
         || lower.starts_with("vcruntime140")
@@ -63,25 +185,42 @@ fn is_companion_llama_lib(file_name: &str, include_cuda: bool) -> bool {
 }
 
 /// On Windows, stage redistributable VC++ / OpenMP runtime DLLs next to `llama-server.exe`
-/// so clean systems without the VC++ Redistributable can launch `llama-server` offline.
+/// ONLY from an explicit redistributable directory (`GUAP_VCREDIST_DIR`), never directly
+/// harvested from `C:\Windows\System32`. Runtime DLLs already shipped alongside `llama-server`
+/// are copied automatically by the companion library loop.
 fn stage_windows_vc_runtime_dlls(out_dir: &Path, staged_rel_paths: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         const RUNTIME_DLLS: &[&str] = &["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "vcomp140.dll"];
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let sys32 = sys_root.join("System32");
+        let Some(redist_os) = std::env::var_os("GUAP_VCREDIST_DIR") else {
+            return Ok(());
+        };
+        let redist_dir = PathBuf::from(redist_os);
+        let lower_dir = redist_dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        if lower_dir.contains("\\system32") || lower_dir.contains("\\syswow64") {
+            bail!(
+                "refusing to harvest Windows system DLLs from protected OS directory {}",
+                redist_dir.display()
+            );
+        }
+        if !redist_dir.is_dir() {
+            bail!(
+                "GUAP_VCREDIST_DIR does not exist or is not a directory: {}",
+                redist_dir.display()
+            );
+        }
         for dll in RUNTIME_DLLS {
             let rel = PathBuf::from("llm").join(dll);
             let dst = out_dir.join(&rel);
             if dst.is_file() {
                 continue;
             }
-            let src = sys32.join(dll);
-            if src.is_file() {
-                fs::copy(&src, &dst)
-                    .with_context(|| format!("failed copying Windows runtime DLL {}", src.display()))?;
+            let src = redist_dir.join(dll);
+            if let Ok(meta) = fs::symlink_metadata(&src)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                fs::copy(&src, &dst).with_context(|| format!("failed copying Windows redist DLL {}", src.display()))?;
                 staged_rel_paths.push(rel);
             }
         }
@@ -103,6 +242,20 @@ pub fn create_portable_bundle(
     gguf_model: Option<&Path>,
     include_cuda: bool,
 ) -> anyhow::Result<BundleSummary> {
+    if let Ok(meta) = fs::symlink_metadata(out_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            bail!(
+                "output path {} exists and is not a regular directory",
+                out_dir.display()
+            );
+        }
+        if fs::read_dir(out_dir)?.next().is_some() {
+            bail!(
+                "output directory {} is not empty; choose a fresh or empty directory so bundle verification does not fail on pre-existing files",
+                out_dir.display()
+            );
+        }
+    }
     fs::create_dir_all(out_dir.join("suites"))?;
     fs::create_dir_all(out_dir.join("llm").join("models"))?;
     fs::create_dir_all(out_dir.join("state"))?;
@@ -146,7 +299,9 @@ pub fn create_portable_bundle(
         };
         let mut copied_suite = false;
         if suite.suite_id == "mail2mail" {
-            // For `mail2mail`, `prefix_args[0]` is `<repo>/mail2mcp.py` when running from source
+            // For `mail2mail`, `prefix_args[0]` is `<repo>/mail2mcp.py` when running from source;
+            // when installed on PATH (`mail2mcp` / `mail2mcp.exe`), `prefix_args` is empty and
+            // `launch.program` is copied directly.
             if let Some(script_str) = launch.prefix_args.first() {
                 let script_path = PathBuf::from(script_str);
                 if let Some(src_dir) = script_path.parent()
@@ -177,6 +332,16 @@ pub fn create_portable_bundle(
                         copied_suite = true;
                     }
                 }
+            } else if launch.program.is_file()
+                && let Some(fname) = launch.program.file_name()
+            {
+                let dst_suite_dir = out_dir.join("suites").join("mail2mail");
+                fs::create_dir_all(&dst_suite_dir)?;
+                let rel = PathBuf::from("suites").join("mail2mail").join(fname);
+                fs::copy(&launch.program, out_dir.join(&rel))
+                    .with_context(|| format!("failed copying suite binary {}", launch.program.display()))?;
+                staged_rel_paths.push(rel);
+                copied_suite = true;
             }
         } else if launch.program.is_file()
             && let Some(fname) = launch.program.file_name()
@@ -308,7 +473,7 @@ pub fn create_portable_bundle(
 
     let mut leaves = Vec::with_capacity(staged_rel_paths.len());
     for (idx, rel) in staged_rel_paths.iter().enumerate() {
-        let (size_bytes, digest_256, digest_512) = hash_file_streaming(&out_dir.join(rel))?;
+        let (size_bytes, digest_256, digest_512) = hash_file_streaming_nofollow(&out_dir.join(rel))?;
         let norm_rel = rel.to_string_lossy().replace('\\', "/");
         leaves.push(CustodyLeaf {
             index: idx,
@@ -400,7 +565,12 @@ fn ensure_no_symlink_components(bundle_dir: &Path, rel: &Path, raw_label: &str) 
     Ok(())
 }
 
-fn collect_bundle_disk_files(bundle_dir: &Path, rel_prefix: &Path, out: &mut BTreeSet<String>) -> anyhow::Result<()> {
+fn collect_bundle_disk_files(
+    bundle_dir: &Path,
+    rel_prefix: &Path,
+    out: &mut BTreeSet<String>,
+    symlink_violations: &mut Vec<String>,
+) -> anyhow::Result<()> {
     let dir = if rel_prefix.as_os_str().is_empty() {
         bundle_dir.to_path_buf()
     } else {
@@ -416,14 +586,21 @@ fn collect_bundle_disk_files(bundle_dir: &Path, rel_prefix: &Path, out: &mut BTr
             rel_prefix.join(&fname)
         };
         let norm = rel.to_string_lossy().replace('\\', "/");
-        if norm == "state" || norm.starts_with("state/") || norm == "portable-manifest.custody.json" {
-            continue;
-        }
+        // Always inspect symlink_metadata BEFORE exempting `state` or the manifest JSON so
+        // symlinked `state/` or manifest replacements are detected and rejected.
         let meta = fs::symlink_metadata(entry.path())?;
         if meta.file_type().is_symlink() {
-            out.insert(norm);
-        } else if meta.is_dir() {
-            collect_bundle_disk_files(bundle_dir, &rel, out)?;
+            symlink_violations.push(format!("{norm}: symlinks are forbidden in portable bundle"));
+            continue;
+        }
+        if norm == "state" && meta.is_dir() {
+            continue;
+        }
+        if norm == "portable-manifest.custody.json" && meta.is_file() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bundle_disk_files(bundle_dir, &rel, out, symlink_violations)?;
         } else {
             out.insert(norm);
         }
@@ -434,12 +611,30 @@ fn collect_bundle_disk_files(bundle_dir: &Path, rel_prefix: &Path, out: &mut BTr
 /// Cryptographically verify every file and the dual SHA-256/SHA-512 Merkle roots of a `guap-portable` directory.
 pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyReport> {
     let manifest_path = bundle_dir.join("portable-manifest.custody.json");
-    let raw = fs::read_to_string(&manifest_path)
+    let manifest_meta = fs::symlink_metadata(&manifest_path)
         .with_context(|| format!("missing custody manifest at {}", manifest_path.display()))?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
+        return Ok(BundleVerifyReport {
+            bundle_dir: bundle_dir.display().to_string(),
+            verified: false,
+            checked_files: 0,
+            mismatches: vec![
+                "portable-manifest.custody.json: symlinks and non-regular manifest files are forbidden".to_string(),
+            ],
+            expected_merkle_sha256: String::new(),
+            actual_merkle_sha256: String::new(),
+        });
+    }
+    let mut manifest_file = open_regular_file_nofollow(&manifest_path)
+        .with_context(|| format!("failed opening custody manifest at {}", manifest_path.display()))?;
+    let mut raw = String::new();
+    manifest_file
+        .read_to_string(&mut raw)
+        .with_context(|| format!("failed reading custody manifest at {}", manifest_path.display()))?;
     let manifest: CustodyManifest = serde_json::from_str(&raw)?;
 
     let mut mismatches = Vec::new();
-    if let Err(err) = verify_custody_manifest(&manifest) {
+    if let Err(err) = verify_custody_manifest_strict(&manifest) {
         mismatches.push(format!("custody manifest verification failed: {err}"));
     }
     let mut sha256_leaves = Vec::with_capacity(manifest.leaves.len());
@@ -479,7 +674,7 @@ pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyR
 
         let target = bundle_dir.join(&rel);
 
-        match hash_file_streaming(&target) {
+        match hash_file_streaming_nofollow(&target) {
             Ok((size_bytes, actual_256, actual_512)) => {
                 counted_bytes = counted_bytes.saturating_add(size_bytes);
                 if size_bytes != leaf.size_bytes || actual_256 != leaf.sha256 || actual_512 != leaf.sha512 {
@@ -504,7 +699,9 @@ pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyR
     }
 
     let mut disk_files = BTreeSet::new();
-    collect_bundle_disk_files(bundle_dir, Path::new(""), &mut disk_files)?;
+    let mut disk_symlinks = Vec::new();
+    collect_bundle_disk_files(bundle_dir, Path::new(""), &mut disk_files, &mut disk_symlinks)?;
+    mismatches.extend(disk_symlinks);
     for extra in disk_files.difference(&expected_paths) {
         mismatches.push(format!("{extra}: unmanifested extra file present in bundle"));
     }
@@ -547,6 +744,16 @@ mod tests {
         assert!(!is_companion_llama_lib("llama-bench-impl.dll", false));
         assert!(!is_companion_llama_lib("ggml-cuda.dll", false));
         assert!(is_companion_llama_lib("ggml-cuda.dll", true));
+        // Linux versioned .so.* and libggml*/libmtmd* companion libraries
+        assert!(is_companion_llama_lib("libllama.so", false));
+        assert!(is_companion_llama_lib("libllama.so.0", false));
+        assert!(is_companion_llama_lib("libggml.so.0", false));
+        assert!(is_companion_llama_lib("libggml-cpu.so.0.9.4", false));
+        assert!(is_companion_llama_lib("libmtmd.so.0", false));
+        assert!(is_companion_llama_lib("libomp.so.5", false));
+        assert!(!is_companion_llama_lib("libggml-cuda.so.0", false));
+        assert!(is_companion_llama_lib("libggml-cuda.so.0", true));
+        assert!(!is_companion_llama_lib("libllama.so.bak", false));
 
         let tmp = tempfile::tempdir().unwrap();
         let llm_src = tmp.path().join("llm_src");
@@ -644,7 +851,7 @@ mod tests {
         // 4. Traversal leaf path pointing outside bundle
         let outside = tmp.path().join("outside_secret.txt");
         fs::write(&outside, b"secret").unwrap();
-        let (sz, s256, s512) = hash_file_streaming(&outside).unwrap();
+        let (sz, s256, s512) = hash_file_streaming_nofollow(&outside).unwrap();
         let mut trav_leaves = orig_manifest.leaves.clone();
         trav_leaves.push(CustodyLeaf {
             index: trav_leaves.len(),
@@ -682,6 +889,19 @@ mod tests {
                 .any(|m| m.contains("metadata_merkle_root_sha256 mismatch"))
         );
 
+        // Stripping metadata_merkle_root_sha256 (downgrade attack) must also fail strict verification
+        let mut stripped_meta = orig_manifest.clone();
+        stripped_meta.metadata_merkle_root_sha256 = None;
+        stripped_meta.custody_version = None;
+        write_custody_manifest_json(&stripped_meta, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.contains("custody manifest verification failed"))
+        );
+
         // Restore valid manifest
         fs::write(&manifest_path, &orig_manifest_raw).unwrap();
         assert!(verify_portable_bundle(&out_dir).unwrap().verified);
@@ -713,6 +933,51 @@ mod tests {
             fs::remove_file(out_dir.join("llm")).unwrap();
             fs::rename(&external_llm, out_dir.join("llm")).unwrap();
             assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+
+            // Replace `state/` with a symlink -> must fail verification
+            let external_state = tmp.path().join("external_state");
+            fs::create_dir_all(&external_state).unwrap();
+            fs::remove_dir_all(out_dir.join("state")).unwrap();
+            symlink(&external_state, out_dir.join("state")).unwrap();
+            let rep = verify_portable_bundle(&out_dir).unwrap();
+            assert!(!rep.verified);
+            assert!(
+                rep.mismatches
+                    .iter()
+                    .any(|m| m.contains("state") && m.contains("symlinks"))
+            );
+            fs::remove_file(out_dir.join("state")).unwrap();
+            fs::create_dir_all(out_dir.join("state")).unwrap();
+            assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+
+            // Replace portable-manifest.custody.json with symlink -> must fail verification
+            let external_manifest = tmp.path().join("ext-manifest.json");
+            fs::write(&external_manifest, &orig_manifest_raw).unwrap();
+            fs::remove_file(&manifest_path).unwrap();
+            symlink(&external_manifest, &manifest_path).unwrap();
+            let rep = verify_portable_bundle(&out_dir).unwrap();
+            assert!(!rep.verified);
+            assert!(
+                rep.mismatches
+                    .iter()
+                    .any(|m| m.contains("portable-manifest.custody.json"))
+            );
+            fs::remove_file(&manifest_path).unwrap();
+            fs::write(&manifest_path, &orig_manifest_raw).unwrap();
+            assert!(verify_portable_bundle(&out_dir).unwrap().verified);
         }
+
+        // 7. Non-empty output directory is rejected cleanly; empty existing dir succeeds
+        let nonempty = tmp.path().join("nonempty_bundle");
+        fs::create_dir_all(&nonempty).unwrap();
+        fs::write(nonempty.join("stale.txt"), b"leftover").unwrap();
+        let err = create_portable_bundle(&cat, &nonempty, None, None, None, false)
+            .expect_err("non-empty out_dir must be rejected");
+        assert!(err.to_string().contains("not empty"));
+
+        let empty_existing = tmp.path().join("empty_existing_bundle");
+        fs::create_dir_all(&empty_existing).unwrap();
+        create_portable_bundle(&cat, &empty_existing, None, None, None, false).unwrap();
+        assert!(verify_portable_bundle(&empty_existing).unwrap().verified);
     }
 }

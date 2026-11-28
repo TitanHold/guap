@@ -6,6 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
 description = "Loopback-enforced offline llama-server HTTP/1.1 client and 6-meta-tool IT administration agent loop"
 
 [dependencies]
