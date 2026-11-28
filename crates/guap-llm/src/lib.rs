@@ -259,7 +259,7 @@ fn http_request(
     let deadline = Instant::now() + timeout;
     let addr_spec = format_host_header(url);
 
-    let addrs: Vec<SocketAddr> = addr_spec
+    let mut addrs: Vec<SocketAddr> = addr_spec
         .to_socket_addrs()
         .map_err(|e| LlmError::Unreachable(addr_spec.clone(), e.to_string()))?
         .filter(|a| a.ip().is_loopback())
@@ -267,13 +267,17 @@ fn http_request(
     if addrs.is_empty() {
         return Err(LlmError::NonLoopbackEndpoint(addr_spec));
     }
+    // Prefer IPv4 loopback first (matches default llama-server bind `127.0.0.1`) while
+    // keeping IPv6 `[::1]` fallback with a fair per-address connect budget so Windows
+    // dual-stack `localhost` resolution (`[::1, 127.0.0.1]`) never burns the entire
+    // deadline waiting on an unbound address family.
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    addrs.dedup();
 
-    // Try every verified loopback address so dual-stack `localhost` (`::1` + `127.0.0.1`)
-    // connects regardless of which loopback family `llama-server` bound to.
     let per_addr_cap = Duration::from_secs(3).min(timeout);
     let mut last_connect_err: Option<std::io::Error> = None;
     let mut connected_stream: Option<TcpStream> = None;
-    for target in &addrs {
+    for (idx, target) in addrs.iter().enumerate() {
         if is_shutdown_requested() {
             return Err(LlmError::Interrupted);
         }
@@ -281,7 +285,15 @@ fn http_request(
         if remaining.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(target, per_addr_cap.min(remaining)) {
+        let remaining_addrs = (addrs.len() - idx) as u32;
+        let per_try = if remaining_addrs > 1 {
+            (remaining / remaining_addrs)
+                .max(Duration::from_millis(1))
+                .min(per_addr_cap)
+        } else {
+            remaining.min(per_addr_cap)
+        };
+        match TcpStream::connect_timeout(target, per_try) {
             Ok(s) => {
                 connected_stream = Some(s);
                 break;
