@@ -6,7 +6,7 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +17,7 @@ use guap_export::{
     CustodyLeaf, ExportFormat, build_custody_manifest, sha256_hex, sha512_hex, write_custody_manifest_json,
 };
 use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode};
-use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, collect_host_summary};
+use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const META_TOOL_COUNT: usize = 6;
+pub const CUSTODY_GENESIS_HASH: &str = "GENESIS";
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
@@ -64,6 +65,9 @@ pub enum RouterError {
 
     #[error("safety refusal: approved job profile '{0}' cannot be overwritten via stage")]
     JobProfileProtected(String),
+
+    #[error("custody audit chain integrity error: {0}")]
+    CustodyChainTampered(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +116,10 @@ pub struct CustodyAuditEntry {
     pub merkle_sha256: String,
     pub merkle_sha512: String,
     pub manifest_path: String,
+    #[serde(default)]
+    pub prev_receipt_hash: String,
+    #[serde(default)]
+    pub entry_hash: String,
 }
 
 #[derive(Debug, Clone)]
@@ -224,23 +232,39 @@ impl RouterEngine {
         }))
     }
 
-    /// Meta-Tool 2: `guap_run_runbook`
-    pub fn run_runbook(&self, runbook_id: &str, persist_report: bool) -> Result<Value, RouterError> {
-        let export_dir = if persist_report { Some(self.reports_dir()) } else { None };
-        let report = self
-            .runbooks
-            .execute(runbook_id, export_dir.as_deref(), ExportFormat::Markdown)?;
+    /// Execute a deterministic runbook with explicit export directory, format, and actor attribution,
+    /// recording a tamper-evident hash-chained custody entry in `custody_log`.
+    pub fn execute_runbook_with_custody(
+        &self,
+        runbook_id: &str,
+        export_dir: Option<&Path>,
+        format: ExportFormat,
+        actor: &str,
+    ) -> Result<RunbookReport, RouterError> {
+        let report = self.runbooks.execute(runbook_id, export_dir, format)?;
         let manifest_path = report
             .exported_manifest_path
             .clone()
             .unwrap_or_else(|| format!("memory://runbooks/{}", report.runbook_id));
         self.record_custody_entry(
-            "guap-router",
+            actor,
             "runbook",
             &report.runbook_id,
             &report.custody.merkle_root_sha256,
             &report.custody.merkle_root_sha512,
             &manifest_path,
+        )?;
+        Ok(report)
+    }
+
+    /// Meta-Tool 2: `guap_run_runbook`
+    pub fn run_runbook(&self, runbook_id: &str, persist_report: bool) -> Result<Value, RouterError> {
+        let export_dir = if persist_report { Some(self.reports_dir()) } else { None };
+        let report = self.execute_runbook_with_custody(
+            runbook_id,
+            export_dir.as_deref(),
+            ExportFormat::Markdown,
+            "guap-router",
         )?;
         Ok(json!({
             "runbook_id": report.runbook_id,
@@ -748,26 +772,57 @@ impl RouterEngine {
     pub fn list_custody_entries(&self) -> Result<Vec<CustodyAuditEntry>, RouterError> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512, manifest_path
-             FROM custody_log ORDER BY recorded_at DESC",
+            "SELECT receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
+                    manifest_path, prev_receipt_hash, entry_hash
+             FROM custody_log ORDER BY rowid DESC",
         )?;
-        let iter = stmt.query_map([], |r| {
-            Ok(CustodyAuditEntry {
-                receipt_id: r.get(0)?,
-                recorded_at: r.get(1)?,
-                actor: r.get(2)?,
-                operation: r.get(3)?,
-                target_id: r.get(4)?,
-                merkle_sha256: r.get(5)?,
-                merkle_sha512: r.get(6)?,
-                manifest_path: r.get(7)?,
-            })
-        })?;
+        let iter = stmt.query_map([], map_custody_row)?;
         let mut out = Vec::new();
         for item in iter {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    /// Verify the entire `custody_log` hash chain in insertion (`rowid ASC`) order.
+    /// Detects field modification on any row (including the tail), row deletion, or row reordering.
+    pub fn verify_custody_chain(&self) -> Result<(), RouterError> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
+                    manifest_path, prev_receipt_hash, entry_hash
+             FROM custody_log ORDER BY rowid ASC",
+        )?;
+        let iter = stmt.query_map([], map_custody_row)?;
+        let mut expected_prev = CUSTODY_GENESIS_HASH.to_string();
+        for (idx, item) in iter.enumerate() {
+            let entry = item?;
+            if entry.prev_receipt_hash != expected_prev {
+                return Err(RouterError::CustodyChainTampered(format!(
+                    "chain link broken at entry #{idx} ('{}'): expected prev_receipt_hash '{expected_prev}', found '{}'",
+                    entry.receipt_id, entry.prev_receipt_hash
+                )));
+            }
+            let recomputed = compute_custody_entry_hash(
+                &entry.receipt_id,
+                &entry.recorded_at,
+                &entry.actor,
+                &entry.operation,
+                &entry.target_id,
+                &entry.merkle_sha256,
+                &entry.merkle_sha512,
+                &entry.manifest_path,
+                &entry.prev_receipt_hash,
+            );
+            if entry.entry_hash.is_empty() || entry.entry_hash != recomputed {
+                return Err(RouterError::CustodyChainTampered(format!(
+                    "entry hash mismatch at entry #{idx} ('{}'): stored '{}', recomputed '{recomputed}'",
+                    entry.receipt_id, entry.entry_hash
+                )));
+            }
+            expected_prev = entry.entry_hash;
+        }
+        Ok(())
     }
 
     fn record_custody_entry(
@@ -780,25 +835,49 @@ impl RouterEngine {
         manifest_path: &str,
     ) -> Result<(), RouterError> {
         let now = Utc::now();
+        let recorded_at = now.to_rfc3339();
         let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
         let receipt_id = format!(
             "rcpt-{}",
             &sha256_hex(format!("{now}:{seq}:{operation}:{target_id}").as_bytes())[..10]
         );
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let prev_receipt_hash = conn
+            .query_row(
+                "SELECT entry_hash FROM custody_log ORDER BY rowid DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| CUSTODY_GENESIS_HASH.to_string());
+        let entry_hash = compute_custody_entry_hash(
+            &receipt_id,
+            &recorded_at,
+            actor,
+            operation,
+            target_id,
+            merkle_sha256,
+            merkle_sha512,
+            manifest_path,
+            &prev_receipt_hash,
+        );
         conn.execute(
             "INSERT INTO custody_log
-             (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512, manifest_path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
+              manifest_path, prev_receipt_hash, entry_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 receipt_id,
-                now.to_rfc3339(),
+                recorded_at,
                 actor,
                 operation,
                 target_id,
                 merkle_sha256,
                 merkle_sha512,
                 manifest_path,
+                prev_receipt_hash,
+                entry_hash,
             ],
         )?;
         Ok(())
@@ -895,9 +974,79 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
             target_id TEXT NOT NULL,
             merkle_sha256 TEXT NOT NULL,
             merkle_sha512 TEXT NOT NULL,
-            manifest_path TEXT NOT NULL
+            manifest_path TEXT NOT NULL,
+            prev_receipt_hash TEXT NOT NULL DEFAULT 'GENESIS',
+            entry_hash TEXT NOT NULL DEFAULT ''
         );",
     )?;
+
+    // Idempotent schema migration for pre-existing SQLite databases lacking hash-chain columns.
+    let mut existing_cols = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(custody_log)")?;
+        let iter = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in iter {
+            existing_cols.push(col?);
+        }
+    }
+    let has_prev_hash = existing_cols.iter().any(|c| c == "prev_receipt_hash");
+    let has_entry_hash = existing_cols.iter().any(|c| c == "entry_hash");
+    if !has_prev_hash {
+        conn.execute(
+            "ALTER TABLE custody_log ADD COLUMN prev_receipt_hash TEXT NOT NULL DEFAULT 'GENESIS'",
+            [],
+        )?;
+    }
+    if !has_entry_hash {
+        conn.execute(
+            "ALTER TABLE custody_log ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+        // One-time backfill sealing any pre-existing legacy rows in rowid order during migration.
+        let mut legacy_rows = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, receipt_id, recorded_at, actor, operation, target_id,
+                        merkle_sha256, merkle_sha512, manifest_path
+                 FROM custody_log ORDER BY rowid ASC",
+            )?;
+            let iter = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            })?;
+            for row in iter {
+                legacy_rows.push(row?);
+            }
+        }
+        let mut prev_hash = CUSTODY_GENESIS_HASH.to_string();
+        for (rowid, receipt_id, recorded_at, actor, operation, target_id, m256, m512, mpath) in legacy_rows {
+            let entry_hash = compute_custody_entry_hash(
+                &receipt_id,
+                &recorded_at,
+                &actor,
+                &operation,
+                &target_id,
+                &m256,
+                &m512,
+                &mpath,
+                &prev_hash,
+            );
+            conn.execute(
+                "UPDATE custody_log SET prev_receipt_hash = ?1, entry_hash = ?2 WHERE rowid = ?3",
+                params![prev_hash, entry_hash, rowid],
+            )?;
+            prev_hash = entry_hash;
+        }
+    }
 
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM job_profiles", [], |r| r.get(0))?;
     if existing == 0 {
@@ -926,6 +1075,48 @@ fn init_schema_and_defaults(conn: &Connection) -> Result<(), rusqlite::Error> {
         )?;
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_custody_entry_hash(
+    receipt_id: &str,
+    recorded_at: &str,
+    actor: &str,
+    operation: &str,
+    target_id: &str,
+    merkle_sha256: &str,
+    merkle_sha512: &str,
+    manifest_path: &str,
+    prev_receipt_hash: &str,
+) -> String {
+    let payload = format!(
+        "custody-v1|{}:{receipt_id}|{}:{recorded_at}|{}:{actor}|{}:{operation}|{}:{target_id}|{}:{merkle_sha256}|{}:{merkle_sha512}|{}:{manifest_path}|{}:{prev_receipt_hash}",
+        receipt_id.len(),
+        recorded_at.len(),
+        actor.len(),
+        operation.len(),
+        target_id.len(),
+        merkle_sha256.len(),
+        merkle_sha512.len(),
+        manifest_path.len(),
+        prev_receipt_hash.len(),
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+fn map_custody_row(r: &rusqlite::Row<'_>) -> Result<CustodyAuditEntry, rusqlite::Error> {
+    Ok(CustodyAuditEntry {
+        receipt_id: r.get(0)?,
+        recorded_at: r.get(1)?,
+        actor: r.get(2)?,
+        operation: r.get(3)?,
+        target_id: r.get(4)?,
+        merkle_sha256: r.get(5)?,
+        merkle_sha512: r.get(6)?,
+        manifest_path: r.get(7)?,
+        prev_receipt_hash: r.get(8)?,
+        entry_hash: r.get(9)?,
+    })
 }
 
 fn map_card_row(r: &rusqlite::Row<'_>) -> Result<ApprovalCard, rusqlite::Error> {
@@ -1874,5 +2065,208 @@ mod tests {
             router.approve_card(&c2.card_id, "op-3"),
             Err(RouterError::InvalidCardState(_, ref st)) if st == "executing"
         ));
+    }
+
+    #[test]
+    fn custody_log_hash_chain_verifies_valid_and_detects_tampering_reordering_and_deletion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
+
+        // Empty chain is valid
+        router.verify_custody_chain().unwrap();
+
+        // Record 3 entries across runbooks and approval cards
+        router.run_runbook("health_and_security_posture", false).unwrap();
+        router
+            .execute_runbook_with_custody("storage_and_backup_audit", None, ExportFormat::Markdown, "guap-cli")
+            .unwrap();
+        let staged = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Chain test",
+                "Restore Manual",
+            )
+            .unwrap();
+        router.approve_card(&staged.card_id, "chain-operator").unwrap();
+
+        // list_custody_entries returns newest first (rowid DESC)
+        let entries = router.list_custody_entries().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2].prev_receipt_hash, CUSTODY_GENESIS_HASH);
+        assert_eq!(entries[1].prev_receipt_hash, entries[2].entry_hash);
+        assert_eq!(entries[0].prev_receipt_hash, entries[1].entry_hash);
+        router.verify_custody_chain().unwrap();
+
+        // 1. Tampering with an interior row's actor must be detected
+        let mid_id = entries[1].receipt_id.clone();
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custody_log SET actor = 'forged-actor' WHERE receipt_id = ?1",
+                params![mid_id],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            router.verify_custody_chain(),
+            Err(RouterError::CustodyChainTampered(_))
+        ));
+        // Restore interior row
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custody_log SET actor = ?1 WHERE receipt_id = ?2",
+                params![entries[1].actor, mid_id],
+            )
+            .unwrap();
+        }
+        router.verify_custody_chain().unwrap();
+
+        // 2. Tampering with the LAST (tail) row's merkle_sha256 must also be detected via entry_hash
+        let tail_id = entries[0].receipt_id.clone();
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custody_log SET merkle_sha256 = 'deadbeef' WHERE receipt_id = ?1",
+                params![tail_id],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            router.verify_custody_chain(),
+            Err(RouterError::CustodyChainTampered(_))
+        ));
+        // Restore tail row
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE custody_log SET merkle_sha256 = ?1 WHERE receipt_id = ?2",
+                params![entries[0].merkle_sha256, tail_id],
+            )
+            .unwrap();
+        }
+        router.verify_custody_chain().unwrap();
+
+        // 3. Reordering rows (swapping row 1 and row 2 in insertion order) must break the chain
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute("DELETE FROM custody_log", []).unwrap();
+            // Insert entry[1] before entry[2] (swapped genesis and second entry)
+            for e in [&entries[1], &entries[2], &entries[0]] {
+                conn.execute(
+                    "INSERT INTO custody_log
+                     (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
+                      manifest_path, prev_receipt_hash, entry_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        e.receipt_id,
+                        e.recorded_at,
+                        e.actor,
+                        e.operation,
+                        e.target_id,
+                        e.merkle_sha256,
+                        e.merkle_sha512,
+                        e.manifest_path,
+                        e.prev_receipt_hash,
+                        e.entry_hash,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        assert!(matches!(
+            router.verify_custody_chain(),
+            Err(RouterError::CustodyChainTampered(_))
+        ));
+
+        // 4. Restore valid order, then delete the middle row -> chain must fail
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute("DELETE FROM custody_log", []).unwrap();
+            for e in [&entries[2], &entries[0]] {
+                conn.execute(
+                    "INSERT INTO custody_log
+                     (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512,
+                      manifest_path, prev_receipt_hash, entry_hash)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        e.receipt_id,
+                        e.recorded_at,
+                        e.actor,
+                        e.operation,
+                        e.target_id,
+                        e.merkle_sha256,
+                        e.merkle_sha512,
+                        e.manifest_path,
+                        e.prev_receipt_hash,
+                        e.entry_hash,
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        assert!(matches!(
+            router.verify_custody_chain(),
+            Err(RouterError::CustodyChainTampered(_))
+        ));
+    }
+
+    #[test]
+    fn custody_log_migration_from_legacy_schema_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("guap_state.sqlite");
+
+        // Create a legacy SQLite DB lacking prev_receipt_hash and entry_hash columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE custody_log (
+                    receipt_id TEXT PRIMARY KEY,
+                    recorded_at TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    merkle_sha256 TEXT NOT NULL,
+                    merkle_sha512 TEXT NOT NULL,
+                    manifest_path TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO custody_log
+                 (receipt_id, recorded_at, actor, operation, target_id, merkle_sha256, merkle_sha512, manifest_path)
+                 VALUES ('rcpt-legacy1', '2026-01-01T00:00:00Z', 'legacy-op', 'runbook', 'health_and_security_posture',
+                         'aaa', 'bbb', 'memory://legacy')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let cfg = RouterConfig {
+            state_dir: tmp.path().to_path_buf(),
+            in_memory_db: false,
+            llm_endpoint: "http://127.0.0.1:9931/v1/chat/completions".to_string(),
+        };
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+
+        // First open migrates schema and seals legacy row
+        let router1 = RouterEngine::new(cfg.clone(), Arc::clone(&cat), Arc::clone(&rb)).unwrap();
+        router1.verify_custody_chain().unwrap();
+        router1.run_runbook("health_and_security_posture", false).unwrap();
+        router1.verify_custody_chain().unwrap();
+        drop(router1);
+
+        // Second open is completely idempotent and preserves the verified 2-entry chain
+        let router2 = RouterEngine::new(cfg, cat, rb).unwrap();
+        let entries = router2.list_custody_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].receipt_id, "rcpt-legacy1");
+        assert_eq!(entries[1].prev_receipt_hash, CUSTODY_GENESIS_HASH);
+        assert_eq!(entries[0].prev_receipt_hash, entries[1].entry_hash);
+        router2.verify_custody_chain().unwrap();
     }
 }

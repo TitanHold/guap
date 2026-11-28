@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use guap_catalog::{KNOWN_SUITES, SuiteCatalog};
 use guap_export::{
     CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
-    hash_file_streaming, write_custody_manifest_json,
+    hash_file_streaming, verify_custody_manifest, write_custody_manifest_json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -439,6 +439,9 @@ pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyR
     let manifest: CustodyManifest = serde_json::from_str(&raw)?;
 
     let mut mismatches = Vec::new();
+    if let Err(err) = verify_custody_manifest(&manifest) {
+        mismatches.push(format!("custody manifest verification failed: {err}"));
+    }
     let mut sha256_leaves = Vec::with_capacity(manifest.leaves.len());
     let mut sha512_leaves = Vec::with_capacity(manifest.leaves.len());
     let mut expected_paths = BTreeSet::new();
@@ -656,11 +659,34 @@ mod tests {
         assert!(!rep.verified);
         assert!(rep.mismatches.iter().any(|m| m.contains("unsafe traversal")));
 
+        // 5. Tampered leaf metadata (non-sequential index or tampered metadata_merkle_root_sha256)
+        let mut bad_meta_index = orig_manifest.clone();
+        bad_meta_index.leaves[0].index = 99;
+        write_custody_manifest_json(&bad_meta_index, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.contains("custody manifest verification failed"))
+        );
+
+        let mut bad_meta_root = orig_manifest.clone();
+        bad_meta_root.metadata_merkle_root_sha256 = Some("0".repeat(64));
+        write_custody_manifest_json(&bad_meta_root, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(
+            rep.mismatches
+                .iter()
+                .any(|m| m.contains("metadata_merkle_root_sha256 mismatch"))
+        );
+
         // Restore valid manifest
         fs::write(&manifest_path, &orig_manifest_raw).unwrap();
         assert!(verify_portable_bundle(&out_dir).unwrap().verified);
 
-        // 5. Symlinked file and symlinked parent directory must be rejected without following
+        // 6. Symlinked file and symlinked parent directory must be rejected without following
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;

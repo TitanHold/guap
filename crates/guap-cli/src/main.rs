@@ -488,7 +488,7 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     ExportFormat::parse(format)?
                 };
                 let target_dir = out_dir.clone().unwrap_or_else(|| router.reports_dir());
-                let report = router.runbooks().execute(runbook_id, Some(&target_dir), fmt)?;
+                let report = router.execute_runbook_with_custody(runbook_id, Some(&target_dir), fmt, "guap-cli")?;
                 if fmt == ExportFormat::Json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -771,5 +771,51 @@ mod tests {
 
         let verify_cli = Cli::try_parse_from(["guap", "bundle", "verify", "--dir", &bundle_dir_str]).unwrap();
         run_cli(&verify_cli).unwrap();
+    }
+
+    #[test]
+    fn cli_runbook_run_records_chained_custody_log_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_str = tmp.path().display().to_string();
+
+        let rb1_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "runbook",
+            "run",
+            "health_and_security_posture",
+            "--format",
+            "md",
+        ])
+        .unwrap();
+        run_cli(&rb1_cli).unwrap();
+
+        let rb2_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "runbook",
+            "run",
+            "storage_and_backup_audit",
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&rb2_cli).unwrap();
+
+        let router = build_stack(&rb2_cli).unwrap();
+        let entries = router.list_custody_entries().unwrap();
+        assert_eq!(entries.len(), 2, "expected 2 custody_log entries from CLI runbook runs");
+        assert_eq!(entries[1].actor, "guap-cli");
+        assert_eq!(entries[1].operation, "runbook");
+        assert_eq!(entries[1].target_id, "health_and_security_posture");
+        assert_eq!(entries[1].prev_receipt_hash, guap_router::CUSTODY_GENESIS_HASH);
+        assert_eq!(entries[0].actor, "guap-cli");
+        assert_eq!(entries[0].operation, "runbook");
+        assert_eq!(entries[0].target_id, "storage_and_backup_audit");
+        assert_eq!(entries[0].prev_receipt_hash, entries[1].entry_hash);
+        router.verify_custody_chain().unwrap();
     }
 }
