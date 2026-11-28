@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -22,7 +23,7 @@ use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -30,6 +31,7 @@ use thiserror::Error;
 pub const META_TOOL_COUNT: usize = 6;
 pub const CUSTODY_GENESIS_HASH: &str = "GENESIS";
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static SQLITE_RETRY_JITTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -189,11 +191,11 @@ impl RouterEngine {
             let db_path = config.state_dir.join("guap_state.sqlite");
             Connection::open(db_path)?
         };
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(Duration::from_secs(10))?;
         if !config.in_memory_db {
-            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+            retry_on_sqlite_busy(|| conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;"))?;
         }
-        init_schema_and_defaults(&mut conn)?;
+        retry_on_sqlite_busy(|| init_schema_and_defaults(&mut conn))?;
         Ok(Self {
             config,
             catalog,
@@ -1151,6 +1153,41 @@ fn insert_custody_entry_in_tx(
         ],
     )?;
     Ok(())
+}
+
+fn is_sqlite_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(sqlite_err, _)
+            if matches!(sqlite_err.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
+}
+
+fn retry_on_sqlite_busy<T, F>(op: F) -> Result<T, rusqlite::Error>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    retry_on_sqlite_busy_with(25, op)
+}
+
+fn retry_on_sqlite_busy_with<T, F>(max_attempts: u32, mut op: F) -> Result<T, rusqlite::Error>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    let limit = max_attempts.max(1);
+    let mut attempt = 0u32;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_sqlite_busy(&err) && attempt + 1 < limit => {
+                attempt += 1;
+                let base_ms = u64::from(attempt.min(20)) * 10;
+                let jitter_ms = SQLITE_RETRY_JITTER.fetch_add(1, Ordering::Relaxed) % 7;
+                thread::sleep(Duration::from_millis(base_ms + jitter_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn init_schema_and_defaults(conn: &mut Connection) -> Result<(), rusqlite::Error> {
@@ -2719,5 +2756,48 @@ mod tests {
             "excerpt exceeded 128 UTF-8 bytes: {}",
             excerpt.len()
         );
+    }
+
+    #[test]
+    fn retry_on_sqlite_busy_retries_transient_locks_and_stops_on_other_errors() {
+        let mut calls = 0u32;
+        let out = retry_on_sqlite_busy(|| {
+            calls += 1;
+            match calls {
+                1 => Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("database is locked".to_string()),
+                )),
+                2 => Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                    Some("database table is locked".to_string()),
+                )),
+                _ => Ok(42),
+            }
+        })
+        .unwrap();
+        assert_eq!(out, 42);
+        assert_eq!(calls, 3);
+
+        let mut non_busy_calls = 0u32;
+        let err = retry_on_sqlite_busy(|| -> Result<(), rusqlite::Error> {
+            non_busy_calls += 1;
+            Err(rusqlite::Error::InvalidQuery)
+        })
+        .unwrap_err();
+        assert!(matches!(err, rusqlite::Error::InvalidQuery));
+        assert_eq!(non_busy_calls, 1);
+
+        let mut exhausted_calls = 0u32;
+        let busy_err = retry_on_sqlite_busy_with(3, || -> Result<(), rusqlite::Error> {
+            exhausted_calls += 1;
+            Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        })
+        .unwrap_err();
+        assert!(is_sqlite_busy(&busy_err));
+        assert_eq!(exhausted_calls, 3);
     }
 }
