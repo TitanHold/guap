@@ -21,24 +21,36 @@ jobs:
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-    - name: Checkout shared guap-kit workspace
-      run: git clone --depth 1 https://github.com/adpaolucci/guap-kit.git ../guap-kit
+    - name: Checkout pinned shared guap-kit workspace
+      shell: bash
+      run: |
+        KIT_REV="$(tr -d '[:space:]' < .guap-kit-rev)"
+        if [[ ! "$KIT_REV" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Invalid .guap-kit-rev '$KIT_REV'. Expected 40-char lowercase commit SHA."
+          exit 1
+        fi
+        rm -rf ../guap-kit
+        git init ../guap-kit
+        git -C ../guap-kit remote add origin https://github.com/adpaolucci/guap-kit.git
+        git -C ../guap-kit fetch --depth 1 origin "$KIT_REV"
+        git -C ../guap-kit checkout --detach FETCH_HEAD
 
     - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
         components: rustfmt, clippy
 
     - name: Rust Cache
-      uses: Swatinem/rust-cache@v2
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
     - name: Install Linux Dependencies
       if: runner.os == 'Linux'
@@ -79,17 +91,29 @@ jobs:
   deny:
     name: Security & License Audit (cargo-deny)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-    - name: Checkout shared guap-kit workspace
-      run: git clone --depth 1 https://github.com/adpaolucci/guap-kit.git ../guap-kit
+    - name: Checkout pinned shared guap-kit workspace
+      shell: bash
+      run: |
+        KIT_REV="$(tr -d '[:space:]' < .guap-kit-rev)"
+        if [[ ! "$KIT_REV" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::Invalid .guap-kit-rev '$KIT_REV'. Expected 40-char lowercase commit SHA."
+          exit 1
+        fi
+        rm -rf ../guap-kit
+        git init ../guap-kit
+        git -C ../guap-kit remote add origin https://github.com/adpaolucci/guap-kit.git
+        git -C ../guap-kit fetch --depth 1 origin "$KIT_REV"
+        git -C ../guap-kit checkout --detach FETCH_HEAD
 
     - name: Set up Rust
-      uses: dtolnay/rust-toolchain@stable
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
     - name: Install cargo-deny
-      uses: taiki-e/install-action@cargo-deny
+      uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-deny
 
-    - name: Audit advisories, licenses, and sources
-      run: cargo deny check advisories licenses sources
+    - name: Audit advisories, bans, licenses, and sources
+      run: cargo deny --locked check advisories bans licenses sources

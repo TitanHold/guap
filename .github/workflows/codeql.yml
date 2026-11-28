@@ -20,22 +20,39 @@ concurrency:
 
 jobs:
   analyze:
-    name: Analyze (rust)
+    name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Checkout shared guap-kit workspace
-        run: git clone --depth 1 https://github.com/adpaolucci/guap-kit.git ../guap-kit
+      - name: Checkout pinned shared guap-kit workspace
+        if: matrix.language == 'rust'
+        shell: bash
+        run: |
+          KIT_REV="$(tr -d '[:space:]' < .guap-kit-rev)"
+          if [[ ! "$KIT_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid .guap-kit-rev '$KIT_REV'. Expected 40-char lowercase commit SHA."
+            exit 1
+          fi
+          rm -rf ../guap-kit
+          git init ../guap-kit
+          git -C ../guap-kit remote add origin https://github.com/adpaolucci/guap-kit.git
+          git -C ../guap-kit fetch --depth 1 origin "$KIT_REV"
+          git -C ../guap-kit checkout --detach FETCH_HEAD
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
-          languages: rust
+          languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
-          category: "/language:rust"
+          category: "/language:${{ matrix.language }}"
