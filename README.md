@@ -21,7 +21,7 @@
 ## Safety & Privacy Invariants
 
 1. **Strictly Single-Machine & Loopback-Only:** Zero inbound network daemon, zero cloud SaaS dependency, and `guap-llm` physically refuses non-loopback endpoints so endpoint telemetry never leaves the machine.
-2. **Tiered Autonomy (Human Approval Cards):** All 254 read-only tools execute freely; mutating fixes (72 tools) run a non-destructive `dry_run` preview first and create a `pending` SQLite **Approval Card** that cannot execute without explicit human operator approval (`guap approvals approve <card_id>`).
+2. **Tiered Autonomy (Human Approval Cards):** All 249 read-only tools execute freely; mutating fixes (77 tools) run a non-destructive `dry_run` preview first and create a `pending` SQLite **Approval Card** that cannot execute without explicit human operator approval (`guap approvals approve <card_id>`).
 3. **Cryptographic Custody:** Every runbook report and approved remediation emits a dual SHA-256 + SHA-512 Merkle `CustodyManifest`.
 4. **Clean-Room Rust:** `#![forbid(unsafe_code)]` across all crates (with Win32 FFI isolated inside `guap-gui-win32`), zero credential extraction, and zero cross-process injection or API hooking.
 
