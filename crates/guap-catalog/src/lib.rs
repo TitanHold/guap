@@ -106,7 +106,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         mcp_bin: "chrome2rust-mcp",
         mcp_prefix_args: &[],
         python_script_fallback: None,
-        supports_allow_mutating_flag: false,
+        supports_allow_mutating_flag: true,
         supports_offline_flag: false,
         expected_tools_hint: 29,
     },
@@ -130,7 +130,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         mcp_bin: "android2rust-mcp",
         mcp_prefix_args: &[],
         python_script_fallback: None,
-        supports_allow_mutating_flag: false,
+        supports_allow_mutating_flag: true,
         supports_offline_flag: false,
         expected_tools_hint: 13,
     },
@@ -142,19 +142,19 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         mcp_bin: "robocopy2rust-mcp",
         mcp_prefix_args: &[],
         python_script_fallback: None,
-        supports_allow_mutating_flag: false,
+        supports_allow_mutating_flag: true,
         supports_offline_flag: false,
         expected_tools_hint: 9,
     },
     SuiteSpec {
         suite_id: "mail2mail",
-        repo_dir: "all2pst",
+        repo_dir: "mail2mail",
         portal: "mail2mail",
         domain: "mail",
         mcp_bin: "mail2mcp",
         mcp_prefix_args: &[],
         python_script_fallback: Some("mail2mcp.py"),
-        supports_allow_mutating_flag: false,
+        supports_allow_mutating_flag: true,
         supports_offline_flag: false,
         expected_tools_hint: 5,
     },
@@ -549,7 +549,8 @@ impl SuiteCatalog {
             }
             ToolExecMode::DryRunPreview => {
                 arg_obj.insert("dry_run".to_string(), Value::Bool(true));
-                arg_obj.insert("confirm_destructive".to_string(), Value::Bool(true));
+                // NEVER escalate a preview into a confirmed mutation
+                arg_obj.remove("confirm_destructive");
             }
             ToolExecMode::ApprovedMutating => {
                 arg_obj.insert("dry_run".to_string(), Value::Bool(false));
@@ -604,15 +605,7 @@ impl SuiteCatalog {
             .as_ref()
             .ok_or_else(|| CatalogError::SuiteBinaryUnavailable(suite.suite_id.clone()))?;
 
-        let mut extra_flags: Vec<String> = Vec::new();
-        if self.config.prefer_suite_offline_flag && suite.supports_offline_flag {
-            extra_flags.push("--offline".to_string());
-        }
-        if matches!(exec_mode, ToolExecMode::DryRunPreview | ToolExecMode::ApprovedMutating)
-            && suite.supports_allow_mutating_flag
-        {
-            extra_flags.push("--allow-mutating".to_string());
-        }
+        let extra_flags = build_downstream_extra_flags(suite, self.config.prefer_suite_offline_flag, exec_mode);
 
         let payload = invoke_mcp_stdio_call(
             launch,
@@ -808,17 +801,28 @@ fn file_mtime(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
+fn repo_dir_candidates(spec: &SuiteSpec) -> Vec<&'static str> {
+    if spec.suite_id == "mail2mail" {
+        vec![spec.repo_dir, "all2pst"]
+    } else {
+        vec![spec.repo_dir]
+    }
+}
+
 fn locate_portable_in_dir(
     base_dir: &Path,
     spec: &SuiteSpec,
     bin_file: &str,
     prefix_args: &[String],
 ) -> Option<McpLaunchSpec> {
-    for candidate in [
+    let mut bin_candidates = vec![
         base_dir.join(bin_file),
         base_dir.join("suites").join(spec.suite_id).join(bin_file),
-        base_dir.join("suites").join(spec.repo_dir).join(bin_file),
-    ] {
+    ];
+    for dir_name in repo_dir_candidates(spec) {
+        bin_candidates.push(base_dir.join("suites").join(dir_name).join(bin_file));
+    }
+    for candidate in bin_candidates {
         if candidate.is_file() {
             return Some(McpLaunchSpec {
                 program: candidate,
@@ -828,10 +832,11 @@ fn locate_portable_in_dir(
     }
 
     if let Some(py_script) = spec.python_script_fallback {
-        for script_candidate in [
-            base_dir.join("suites").join(spec.suite_id).join(py_script),
-            base_dir.join("suites").join(spec.repo_dir).join(py_script),
-        ] {
+        let mut script_candidates = vec![base_dir.join("suites").join(spec.suite_id).join(py_script)];
+        for dir_name in repo_dir_candidates(spec) {
+            script_candidates.push(base_dir.join("suites").join(dir_name).join(py_script));
+        }
+        for script_candidate in script_candidates {
             if script_candidate.is_file()
                 && let Some(py_exe) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
                     .or_else(|| find_on_path("python"))
@@ -873,36 +878,38 @@ fn locate_suite_mcp_binary(
             return locate_portable_in_dir(root, spec, &bin_file, &prefix_args);
         }
 
-        let repo_path = root.join(spec.repo_dir);
-        let debug_bin = repo_path.join("target").join("debug").join(&bin_file);
-        let release_bin = repo_path.join("target").join("release").join(&bin_file);
-        let chosen = match (debug_bin.is_file(), release_bin.is_file()) {
-            (true, true) => {
-                if prefer_release || file_mtime(&release_bin) > file_mtime(&debug_bin) {
-                    Some(release_bin)
-                } else {
-                    Some(debug_bin)
+        for dir_name in repo_dir_candidates(spec) {
+            let repo_path = root.join(dir_name);
+            let debug_bin = repo_path.join("target").join("debug").join(&bin_file);
+            let release_bin = repo_path.join("target").join("release").join(&bin_file);
+            let chosen = match (debug_bin.is_file(), release_bin.is_file()) {
+                (true, true) => {
+                    if prefer_release || file_mtime(&release_bin) > file_mtime(&debug_bin) {
+                        Some(release_bin)
+                    } else {
+                        Some(debug_bin)
+                    }
                 }
+                (true, false) => Some(debug_bin),
+                (false, true) => Some(release_bin),
+                (false, false) => None,
+            };
+            if let Some(program) = chosen {
+                return Some(McpLaunchSpec { program, prefix_args });
             }
-            (true, false) => Some(debug_bin),
-            (false, true) => Some(release_bin),
-            (false, false) => None,
-        };
-        if let Some(program) = chosen {
-            return Some(McpLaunchSpec { program, prefix_args });
-        }
 
-        // Python fallback for `all2pst` (`mail2mcp.py`)
-        if let Some(py_script) = spec.python_script_fallback {
-            let script_path = repo_path.join(py_script);
-            if script_path.is_file()
-                && let Some(py_exe) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
-                    .or_else(|| find_on_path("python"))
-            {
-                return Some(McpLaunchSpec {
-                    program: py_exe,
-                    prefix_args: vec![script_path.display().to_string()],
-                });
+            // Python fallback for `mail2mail` (`mail2mcp.py`, legacy `all2pst`)
+            if let Some(py_script) = spec.python_script_fallback {
+                let script_path = repo_path.join(py_script);
+                if script_path.is_file()
+                    && let Some(py_exe) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
+                        .or_else(|| find_on_path("python"))
+                {
+                    return Some(McpLaunchSpec {
+                        program: py_exe,
+                        prefix_args: vec![script_path.display().to_string()],
+                    });
+                }
             }
         }
     }
@@ -938,7 +945,9 @@ fn read_suite_metadata(workspace_root: Option<&Path>, spec: &SuiteSpec) -> Optio
     }
     if let Some(root) = workspace_root {
         candidates.push(root.join("suites").join(spec.suite_id).join("metadata.json"));
-        candidates.push(root.join(spec.repo_dir).join("metadata.json"));
+        for dir_name in repo_dir_candidates(spec) {
+            candidates.push(root.join(dir_name).join("metadata.json"));
+        }
     }
     for meta_path in candidates {
         if let Ok(raw) = fs::read_to_string(meta_path)
@@ -1069,13 +1078,33 @@ fn probe_suite_tools_cli(launch: &McpLaunchSpec, timeout: Duration) -> Result<Ve
     Err("expected JSON array or { tools: [...] }".to_string())
 }
 
-fn infer_read_only(spec: &SuiteSpec, tool_name: &str, raw: &Value) -> (bool, bool) {
-    if spec.suite_id == "forensics2rust" || spec.suite_id == "chrome2rust" {
-        return (true, false);
+fn build_downstream_extra_flags(
+    suite: &DiscoveredSuite,
+    prefer_suite_offline_flag: bool,
+    exec_mode: ToolExecMode,
+) -> Vec<String> {
+    let mut extra_flags: Vec<String> = Vec::new();
+    if prefer_suite_offline_flag && suite.supports_offline_flag {
+        extra_flags.push("--offline".to_string());
     }
+    // Downstream suites accept `--allow-mutating` (not `--dry-run-only`). For `DryRunPreview`,
+    // `call_tool` has ALREADY gated on `supports_dry_run_arg == true`, forced `dry_run = true`,
+    // and removed `confirm_destructive` so downstream policy gates can never escalate to mutation.
+    if matches!(exec_mode, ToolExecMode::DryRunPreview | ToolExecMode::ApprovedMutating)
+        && suite.supports_allow_mutating_flag
+    {
+        extra_flags.push("--allow-mutating".to_string());
+    }
+    extra_flags
+}
+
+fn infer_read_only(spec: &SuiteSpec, tool_name: &str, raw: &Value) -> (bool, bool) {
     if let Some(ann) = raw.get("annotations").and_then(Value::as_object) {
         let ro = ann.get("readOnlyHint").and_then(Value::as_bool);
         let destr = ann.get("destructiveHint").and_then(Value::as_bool);
+        if destr == Some(true) {
+            return (false, true);
+        }
         if let Some(r) = ro {
             return (r, destr.unwrap_or(!r));
         }
@@ -1091,14 +1120,26 @@ fn infer_read_only(spec: &SuiteSpec, tool_name: &str, raw: &Value) -> (bool, boo
     {
         return (false, true);
     }
+    if spec.suite_id == "forensics2rust" {
+        return (true, false);
+    }
 
     let lower = tool_name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_non_dry_run = tokens
+        .iter()
+        .enumerate()
+        .any(|(i, &t)| t == "run" && !(i > 0 && tokens[i - 1] == "dry"));
     let mutating_verbs = [
         "convert",
         "split",
         "merge",
         "execute",
-        "run_job",
+        "exec",
+        "shell",
         "edit",
         "strip",
         "toggle",
@@ -1108,12 +1149,69 @@ fn infer_read_only(spec: &SuiteSpec, tool_name: &str, raw: &Value) -> (bool, boo
         "remove",
         "update",
         "changer",
-        "set_",
+        "set",
         "write",
         "extract",
-        "WOL",
+        "wol",
         "wake",
+        "restart",
+        "stop",
+        "start",
+        "disable",
+        "enable",
+        "flush",
+        "restore",
+        "move",
+        "save",
+        "push",
+        "pull",
+        "install",
+        "uninstall",
+        "flash",
+        "reboot",
+        "sideload",
+        "backup",
+        "apply",
+        "close",
+        "add",
+        "modify",
+        "create",
+        "schedule",
+        "approve",
+        "reject",
+        "export",
+        "copy",
+        "clear",
+        "purge",
+        "wipe",
+        "patch",
+        "rename",
+        "format",
+        "carve",
+        "reset",
+        "revert",
+        "rollback",
+        "sync",
+        "mirror",
+        "revoke",
+        "grant",
+        "block",
+        "quarantine",
+        "clean",
+        "prune",
+        "repair",
+        "fix",
+        "remediate",
     ];
+    let has_mutating_verb = has_non_dry_run
+        || lower.contains("run_job")
+        || mutating_verbs
+            .iter()
+            .any(|v| tokens.contains(v) || (v.len() >= 5 && lower.contains(v)));
+    if has_mutating_verb {
+        return (false, true);
+    }
+
     let read_only_hints = [
         "sniff",
         "validate",
@@ -1122,25 +1220,27 @@ fn infer_read_only(spec: &SuiteSpec, tool_name: &str, raw: &Value) -> (bool, boo
         "list",
         "view",
         "status",
-        "report",
-        "custody",
         "environment",
         "presets",
         "parse",
         "decode",
-        "profiles",
-        "dry_run",
         "preview",
         "info",
         "classify",
+        "analyze",
+        "search",
+        "find",
+        "get",
+        "show",
+        "check",
     ];
-    if read_only_hints.iter().any(|h| lower.contains(h)) {
+    let is_dry_run_bigram = tokens.windows(2).any(|w| w == ["dry", "run"]);
+    if is_dry_run_bigram || read_only_hints.iter().any(|h| tokens.contains(h)) {
         return (true, false);
     }
-    if mutating_verbs.iter().any(|v| lower.contains(&v.to_ascii_lowercase())) {
-        return (false, true);
-    }
-    (true, false)
+
+    // Fail closed: unknown unannotated tools must require approval rather than running in ReadOnly mode
+    (false, true)
 }
 
 fn parse_raw_tool(spec: &SuiteSpec, raw: &Value) -> Option<IndexedTool> {
@@ -1162,7 +1262,9 @@ fn parse_raw_tool(spec: &SuiteSpec, raw: &Value) -> Option<IndexedTool> {
     let supports_dry_run_arg = input_schema
         .get("properties")
         .and_then(Value::as_object)
-        .map(|p| p.contains_key("dry_run"))
+        .and_then(|p| p.get("dry_run"))
+        .and_then(Value::as_object)
+        .map(|prop| prop.get("type").and_then(Value::as_str).is_none_or(|t| t == "boolean"))
         .unwrap_or(false);
     let (read_only, destructive) = infer_read_only(spec, &tool_name, raw);
     let keywords = extract_keywords(&tool_name, &description, spec.domain);
@@ -1203,8 +1305,10 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
             let read_only = item.get("readOnly").and_then(Value::as_bool).unwrap_or_else(|| {
                 if has_actions {
                     true
+                } else if let Some(mutating) = item.get("mutatingAction").and_then(Value::as_bool) {
+                    !mutating
                 } else {
-                    !item.get("mutatingAction").and_then(Value::as_bool).unwrap_or(false)
+                    infer_read_only(spec, id, item).0
                 }
             });
             let keywords = extract_keywords(id, &desc, spec.domain);
@@ -1217,7 +1321,7 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 description: desc,
                 read_only,
                 destructive: !read_only,
-                supports_dry_run_arg: !read_only,
+                supports_dry_run_arg: item.get("supportsDryRun").and_then(Value::as_bool).unwrap_or(false),
                 input_schema: json!({ "type": "object", "properties": {} }),
                 keywords,
             });
@@ -1234,6 +1338,15 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let supports_dry_run = item.get("supportsDryRun").and_then(Value::as_bool).unwrap_or(false);
+            let mut props = Map::new();
+            if supports_dry_run {
+                props.insert("dry_run".to_string(), json!({ "type": "boolean", "default": false }));
+            }
+            props.insert(
+                "confirm_destructive".to_string(),
+                json!({ "type": "boolean", "default": false }),
+            );
             let keywords = extract_keywords(id, &desc, spec.domain);
             out.push(IndexedTool {
                 suite_id: spec.suite_id.to_string(),
@@ -1244,13 +1357,10 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 description: desc,
                 read_only: false,
                 destructive: true,
-                supports_dry_run_arg: true,
+                supports_dry_run_arg: supports_dry_run,
                 input_schema: json!({
                     "type": "object",
-                    "properties": {
-                        "dry_run": { "type": "boolean", "default": false },
-                        "confirm_destructive": { "type": "boolean", "default": false }
-                    }
+                    "properties": Value::Object(props),
                 }),
                 keywords,
             });
@@ -1888,5 +1998,154 @@ mod tests {
         assert!(parsed[1].read_only);
         assert!(!parsed[2].read_only);
         assert!(!parsed[3].read_only);
+        assert!(!parsed[3].supports_dry_run_arg);
+    }
+
+    #[test]
+    fn infer_read_only_fails_closed_and_prioritizes_mutating_verbs() {
+        let sys_spec = &KNOWN_SUITES[0];
+        let chrome_spec = &KNOWN_SUITES[5];
+
+        // Mutating verbs take precedence over read-only nouns like "profiles" or "status"
+        assert_eq!(infer_read_only(sys_spec, "delete_profiles", &json!({})), (false, true));
+        assert_eq!(infer_read_only(sys_spec, "update_status", &json!({})), (false, true));
+        assert_eq!(infer_read_only(sys_spec, "restart_service", &json!({})), (false, true));
+        assert_eq!(infer_read_only(sys_spec, "flush_dns", &json!({})), (false, true));
+        assert_eq!(infer_read_only(sys_spec, "restore_backup", &json!({})), (false, true));
+        // Unannotated unknown tool fails closed
+        assert_eq!(infer_read_only(sys_spec, "mystery_op", &json!({})), (false, true));
+        // Substring collisions with short read-only hints ("get", "info", "list") must NOT bypass fail-closed
+        assert_eq!(infer_read_only(sys_spec, "target_nuke", &json!({})), (false, true));
+        assert_eq!(infer_read_only(sys_spec, "reinforce_policy", &json!({})), (false, true));
+        assert_eq!(
+            infer_read_only(sys_spec, "run_preview_attack", &json!({})),
+            (false, true)
+        );
+        // Contradictory annotations with destructiveHint=true fail closed
+        assert_eq!(
+            infer_read_only(
+                sys_spec,
+                "weird_tool",
+                &json!({ "annotations": { "readOnlyHint": true, "destructiveHint": true } })
+            ),
+            (false, true)
+        );
+        // Explicit dry_run / preview stays read-only
+        assert_eq!(
+            infer_read_only(sys_spec, "android2rust_dry_run", &json!({})),
+            (true, false)
+        );
+        // chrome2rust honors explicit destructive annotations rather than assuming all RO
+        assert_eq!(
+            infer_read_only(
+                chrome_spec,
+                "chrome2rust_cache_extract",
+                &json!({ "annotations": { "readOnlyHint": false, "destructiveHint": true } })
+            ),
+            (false, true)
+        );
+
+        // parse_metadata_v2_tools without actions/readOnly/mutatingAction fails closed on unannotated tools
+        let unannotated_meta = json!({
+            "tools": [
+                { "id": "mystery_op", "title": "Unannotated" },
+                { "id": "list_items", "title": "List items" }
+            ]
+        });
+        let parsed = parse_metadata_v2_tools(sys_spec, &unannotated_meta);
+        assert!(!parsed[0].read_only);
+        assert!(parsed[1].read_only);
+    }
+
+    #[test]
+    fn dry_run_preview_never_injects_confirm_destructive() {
+        let cat = SuiteCatalog::discover(CatalogConfig::offline());
+        let preview = cat
+            .call_tool(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Spooler", "confirm_destructive": true }),
+                ToolExecMode::DryRunPreview,
+            )
+            .expect("dry run preview succeeds");
+        assert_eq!(preview.payload["dry_run"], json!(true));
+        assert!(preview.payload["arguments"].get("confirm_destructive").is_none());
+
+        // In Live mode, a mutating tool without native supports_dry_run_arg synthesizes a preview
+        // without spawning any child binary and never retains confirm_destructive.
+        let tmp = tempfile::tempdir().unwrap();
+        let meta_dir = tmp.path().join("sys2rust");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::write(
+            meta_dir.join("metadata.json"),
+            r#"{"version":"0.1.0","tools":[{"id":"nuke_target","readOnly":false}]}"#,
+        )
+        .unwrap();
+        let live_cat = SuiteCatalog::discover(CatalogConfig {
+            mode: CatalogMode::Live,
+            workspace_root: Some(tmp.path().to_path_buf()),
+            call_timeout: Duration::from_secs(2),
+            prefer_suite_offline_flag: false,
+            prefer_release_binaries: false,
+        });
+        let synth = live_cat
+            .call_tool(
+                "sys2rust/nuke_target",
+                &json!({ "confirm_destructive": true }),
+                ToolExecMode::DryRunPreview,
+            )
+            .expect("synthesized dry-run preview without child spawn");
+        assert!(synth.simulated);
+        assert_eq!(synth.payload["dry_run"], json!(true));
+        assert!(synth.payload["planned_arguments"].get("confirm_destructive").is_none());
+
+        // ReadOnly downstream flag builder must never include --allow-mutating
+        let sys_suite = cat.get_suite("sys2rust").unwrap();
+        assert!(
+            !build_downstream_extra_flags(sys_suite, false, ToolExecMode::ReadOnly)
+                .contains(&"--allow-mutating".to_string())
+        );
+    }
+
+    #[test]
+    fn discovers_mail2mail_repo_dir_and_legacy_all2pst_fallback() {
+        let spec = KNOWN_SUITES
+            .iter()
+            .find(|s| s.suite_id == "mail2mail")
+            .expect("mail2mail spec");
+        assert_eq!(spec.repo_dir, "mail2mail");
+
+        // Primary `mail2mail/` layout
+        let tmp_primary = tempfile::tempdir().unwrap();
+        let m2m_dir = tmp_primary.path().join("mail2mail");
+        fs::create_dir_all(&m2m_dir).unwrap();
+        fs::write(m2m_dir.join("mail2mcp.py"), "# stub\n").unwrap();
+        fs::write(
+            m2m_dir.join("metadata.json"),
+            r#"{"version":"2.3.0","description":"mail2mail"}"#,
+        )
+        .unwrap();
+
+        let meta_primary = read_suite_metadata(Some(tmp_primary.path()), spec).expect("primary metadata");
+        assert_eq!(meta_primary["version"], json!("2.3.0"));
+        if let Some(launch) = locate_suite_mcp_binary(Some(tmp_primary.path()), spec, false) {
+            assert!(launch.prefix_args.iter().any(|a| a.contains("mail2mail")));
+        }
+
+        // Legacy `all2pst/` fallback when `mail2mail/` is absent
+        let tmp_legacy = tempfile::tempdir().unwrap();
+        let legacy_dir = tmp_legacy.path().join("all2pst");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(legacy_dir.join("mail2mcp.py"), "# legacy stub\n").unwrap();
+        fs::write(
+            legacy_dir.join("metadata.json"),
+            r#"{"version":"2.2.0","description":"legacy"}"#,
+        )
+        .unwrap();
+
+        let meta_legacy = read_suite_metadata(Some(tmp_legacy.path()), spec).expect("legacy metadata");
+        assert_eq!(meta_legacy["version"], json!("2.2.0"));
+        if let Some(launch) = locate_suite_mcp_binary(Some(tmp_legacy.path()), spec, false) {
+            assert!(launch.prefix_args.iter().any(|a| a.contains("all2pst")));
+        }
     }
 }

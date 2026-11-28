@@ -7,7 +7,9 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::Utc;
 use guap_catalog::{CatalogError, SuiteCatalog, ToolExecMode};
@@ -26,6 +28,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const META_TOOL_COUNT: usize = 6;
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum RouterError {
@@ -55,6 +58,12 @@ pub enum RouterError {
 
     #[error("safety refusal: job profile '{0}' is not approved for execution")]
     JobNotApproved(String),
+
+    #[error("safety refusal: job profile '{0}' is disabled")]
+    JobDisabled(String),
+
+    #[error("safety refusal: approved job profile '{0}' cannot be overwritten via stage")]
+    JobProfileProtected(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +178,7 @@ impl RouterEngine {
             let db_path = config.state_dir.join("guap_state.sqlite");
             Connection::open(db_path)?
         };
+        conn.busy_timeout(Duration::from_secs(5))?;
         init_schema_and_defaults(&conn)?;
         Ok(Self {
             config,
@@ -308,11 +318,13 @@ impl RouterEngine {
             .catalog
             .call_tool(tool_ref, arguments, ToolExecMode::DryRunPreview)?;
         let now = Utc::now();
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
         let card_hash = sha256_hex(
             format!(
-                "{}:{}:{}",
+                "{}:{}:{}:{}",
                 preview.qualified_id,
                 now.timestamp_nanos_opt().unwrap_or(0),
+                seq,
                 rationale
             )
             .as_bytes(),
@@ -372,10 +384,30 @@ impl RouterEngine {
     /// Human-only action: explicitly approve and execute a `pending` Approval Card,
     /// writing a cryptographic Merkle `CustodyManifest` receipt to disk.
     pub fn approve_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
-        let mut card = self.get_card(card_id)?;
-        if card.status != "pending" {
-            return Err(RouterError::InvalidCardState(card_id.to_string(), card.status));
-        }
+        // Atomically transition pending -> executing under the SQLite lock so concurrent
+        // approval requests cannot double-execute the mutating downstream action.
+        let mut card = {
+            let conn = self.conn.lock().expect("sqlite mutex poisoned");
+            let claimed = conn.execute(
+                "UPDATE approval_cards SET status = 'executing' WHERE card_id = ?1 AND status = 'pending'",
+                params![card_id],
+            )?;
+            let row = conn
+                .query_row(
+                    "SELECT card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
+                            arguments_json, dry_run_preview_json, execution_result_json,
+                            custody_merkle_sha256, decided_at
+                     FROM approval_cards WHERE card_id = ?1",
+                    params![card_id],
+                    map_card_row,
+                )
+                .optional()?
+                .ok_or_else(|| RouterError::CardNotFound(card_id.to_string()))?;
+            if claimed == 0 {
+                return Err(RouterError::InvalidCardState(card_id.to_string(), row.status));
+            }
+            row
+        };
 
         let decided_at = Utc::now().to_rfc3339();
         let outcome_res = self
@@ -387,88 +419,120 @@ impl RouterEngine {
             Err(err) => ("failed".to_string(), json!({ "error": err.to_string() })),
         };
 
-        // Persist pre/post custody receipt + Merkle manifest
+        // Persist pre/post custody receipt + Merkle manifest.
+        // If receipt writing fails after execution has already occurred, transition the card
+        // out of 'executing' into its terminal outcome so it is never left wedged or re-runnable.
         let receipts_dir = self.receipts_dir();
-        fs::create_dir_all(&receipts_dir)?;
         let receipt_path = receipts_dir.join(format!("{}.receipt.json", card.card_id));
-        let receipt_bytes = serde_json::to_vec_pretty(&json!({
-            "card_id": card.card_id,
-            "approved_by": actor,
-            "decided_at": decided_at,
-            "tool_id": card.tool_id,
-            "rationale": card.rationale,
-            "rollback_hint": card.rollback_hint,
-            "arguments": card.arguments,
-            "dry_run_preview": card.dry_run_preview,
-            "execution_result": exec_json,
-            "status": new_status,
-        }))?;
-        fs::write(&receipt_path, &receipt_bytes)?;
-
-        let leaf = CustodyLeaf {
-            index: 0,
-            path: receipt_path.display().to_string(),
-            size_bytes: receipt_bytes.len() as u64,
-            sha256: sha256_hex(&receipt_bytes),
-            sha512: sha512_hex(&receipt_bytes),
-        };
-        let manifest = build_custody_manifest(
-            format!("guap.approval.{}", card.card_id),
-            env!("CARGO_PKG_VERSION"),
-            vec![leaf],
-        );
         let manifest_path = receipts_dir.join(format!("{}.custody.json", card.card_id));
-        write_custody_manifest_json(&manifest, &manifest_path)
-            .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+        let persist_result: Result<(String, String), RouterError> = (|| {
+            fs::create_dir_all(&receipts_dir)?;
+            let receipt_bytes = serde_json::to_vec_pretty(&json!({
+                "card_id": card.card_id,
+                "approved_by": actor,
+                "decided_at": decided_at,
+                "tool_id": card.tool_id,
+                "rationale": card.rationale,
+                "rollback_hint": card.rollback_hint,
+                "arguments": card.arguments,
+                "dry_run_preview": card.dry_run_preview,
+                "execution_result": exec_json,
+                "status": new_status,
+            }))?;
+            fs::write(&receipt_path, &receipt_bytes)?;
 
-        let exec_str = serde_json::to_string(&exec_json)?;
-        {
-            let conn = self.conn.lock().expect("sqlite mutex poisoned");
-            conn.execute(
-                "UPDATE approval_cards
-                 SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = ?3, decided_at = ?4
-                 WHERE card_id = ?5",
-                params![
-                    new_status,
-                    exec_str,
-                    manifest.merkle_root_sha256,
-                    decided_at,
-                    card.card_id
-                ],
-            )?;
+            let leaf = CustodyLeaf {
+                index: 0,
+                path: receipt_path.display().to_string(),
+                size_bytes: receipt_bytes.len() as u64,
+                sha256: sha256_hex(&receipt_bytes),
+                sha512: sha512_hex(&receipt_bytes),
+            };
+            let manifest = build_custody_manifest(
+                format!("guap.approval.{}", card.card_id),
+                env!("CARGO_PKG_VERSION"),
+                vec![leaf],
+            );
+            write_custody_manifest_json(&manifest, &manifest_path)
+                .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+            Ok((manifest.merkle_root_sha256, manifest.merkle_root_sha512))
+        })();
+
+        match persist_result {
+            Ok((merkle_256, merkle_512)) => {
+                let exec_str = serde_json::to_string(&exec_json)?;
+                {
+                    let conn = self.conn.lock().expect("sqlite mutex poisoned");
+                    conn.execute(
+                        "UPDATE approval_cards
+                         SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = ?3, decided_at = ?4
+                         WHERE card_id = ?5 AND status = 'executing'",
+                        params![new_status, exec_str, merkle_256, decided_at, card.card_id],
+                    )?;
+                }
+
+                self.record_custody_entry(
+                    actor,
+                    &format!("approve_card:{new_status}"),
+                    &card.tool_id,
+                    &merkle_256,
+                    &merkle_512,
+                    &manifest_path.display().to_string(),
+                )?;
+
+                card.status = new_status;
+                card.execution_result = Some(exec_json);
+                card.custody_merkle_sha256 = Some(merkle_256);
+                card.decided_at = Some(decided_at);
+                Ok(card)
+            }
+            Err(persist_err) => {
+                let fallback_result = json!({
+                    "execution_result": exec_json,
+                    "receipt_error": persist_err.to_string(),
+                });
+                let exec_str = serde_json::to_string(&fallback_result).unwrap_or_else(|_| "{}".to_string());
+                if let Ok(conn) = self.conn.lock() {
+                    let _ = conn.execute(
+                        "UPDATE approval_cards
+                         SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = NULL, decided_at = ?3
+                         WHERE card_id = ?4 AND status = 'executing'",
+                        params![new_status, exec_str, decided_at, card.card_id],
+                    );
+                }
+                Err(persist_err)
+            }
         }
-
-        self.record_custody_entry(
-            actor,
-            &format!("approve_card:{new_status}"),
-            &card.tool_id,
-            &manifest.merkle_root_sha256,
-            &manifest.merkle_root_sha512,
-            &manifest_path.display().to_string(),
-        )?;
-
-        card.status = new_status;
-        card.execution_result = Some(exec_json);
-        card.custody_merkle_sha256 = Some(manifest.merkle_root_sha256);
-        card.decided_at = Some(decided_at);
-        Ok(card)
     }
 
     pub fn reject_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
-        let mut card = self.get_card(card_id)?;
-        if card.status != "pending" {
-            return Err(RouterError::InvalidCardState(card_id.to_string(), card.status));
-        }
         let decided_at = Utc::now().to_rfc3339();
         let reject_note = json!({ "rejected_by": actor, "decided_at": decided_at });
         let reject_str = serde_json::to_string(&reject_note)?;
-        {
+        let mut card = {
             let conn = self.conn.lock().expect("sqlite mutex poisoned");
-            conn.execute(
-                "UPDATE approval_cards SET status = 'rejected', execution_result_json = ?1, decided_at = ?2 WHERE card_id = ?3",
+            let changed = conn.execute(
+                "UPDATE approval_cards
+                 SET status = 'rejected', execution_result_json = ?1, decided_at = ?2
+                 WHERE card_id = ?3 AND status = 'pending'",
                 params![reject_str, decided_at, card_id],
             )?;
-        }
+            let row = conn
+                .query_row(
+                    "SELECT card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
+                            arguments_json, dry_run_preview_json, execution_result_json,
+                            custody_merkle_sha256, decided_at
+                     FROM approval_cards WHERE card_id = ?1",
+                    params![card_id],
+                    map_card_row,
+                )
+                .optional()?
+                .ok_or_else(|| RouterError::CardNotFound(card_id.to_string()))?;
+            if changed == 0 {
+                return Err(RouterError::InvalidCardState(card_id.to_string(), row.status));
+            }
+            row
+        };
         card.status = "rejected".to_string();
         card.execution_result = Some(reject_note);
         card.decided_at = Some(decided_at);
@@ -553,12 +617,34 @@ impl RouterEngine {
     ) -> Result<JobProfile, RouterError> {
         let steps_json = serde_json::to_string(&steps)?;
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "INSERT OR REPLACE INTO job_profiles
+        let existing_approved: Option<i64> = conn
+            .query_row(
+                "SELECT approved FROM job_profiles WHERE profile_id = ?1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_approved.is_some_and(|v| v != 0) {
+            return Err(RouterError::JobProfileProtected(profile_id.to_string()));
+        }
+        let changed = conn.execute(
+            "INSERT INTO job_profiles
              (profile_id, name, schedule_hint, enabled, approved, steps_json, last_run_at, last_status)
-             VALUES (?1, ?2, ?3, 0, 0, ?4, NULL, 'staged_pending_approval')",
+             VALUES (?1, ?2, ?3, 0, 0, ?4, NULL, 'staged_pending_approval')
+             ON CONFLICT(profile_id) DO UPDATE SET
+               name = excluded.name,
+               schedule_hint = excluded.schedule_hint,
+               enabled = 0,
+               approved = 0,
+               steps_json = excluded.steps_json,
+               last_run_at = NULL,
+               last_status = 'staged_pending_approval'
+             WHERE job_profiles.approved = 0",
             params![profile_id, name, schedule_hint, steps_json],
         )?;
+        if changed == 0 {
+            return Err(RouterError::JobProfileProtected(profile_id.to_string()));
+        }
         Ok(JobProfile {
             profile_id: profile_id.to_string(),
             name: name.to_string(),
@@ -603,6 +689,9 @@ impl RouterEngine {
         let job = self.get_job_profile(profile_id)?;
         if !job.approved {
             return Err(RouterError::JobNotApproved(profile_id.to_string()));
+        }
+        if !job.enabled {
+            return Err(RouterError::JobDisabled(profile_id.to_string()));
         }
         let mut step_results = Vec::with_capacity(job.steps.len());
         let mut overall_ok = true;
@@ -691,9 +780,10 @@ impl RouterEngine {
         manifest_path: &str,
     ) -> Result<(), RouterError> {
         let now = Utc::now();
+        let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
         let receipt_id = format!(
             "rcpt-{}",
-            &sha256_hex(format!("{now}:{operation}:{target_id}").as_bytes())[..10]
+            &sha256_hex(format!("{now}:{seq}:{operation}:{target_id}").as_bytes())[..10]
         );
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
@@ -1227,7 +1317,12 @@ impl ActionCommand for ManageScheduleMetaTool {
                             arguments: json!({}),
                         }],
                     )
-                    .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+                    .map_err(|e| match e {
+                        RouterError::JobProfileProtected(msg) => McpToolError::PolicyDenied(format!(
+                            "approved job profile '{msg}' cannot be overwritten via stage"
+                        )),
+                        other => McpToolError::ExecutionFailed(other.to_string()),
+                    })?;
                 Ok(json!({
                     "staged": true,
                     "requires_human_approval": true,
@@ -1588,5 +1683,196 @@ mod tests {
 
         let weekly = router.run_job_profile("weekly_health_audit").unwrap();
         assert_eq!(weekly["status"], json!("succeeded"));
+
+        // 6. Staging over an already-approved job profile must be refused (-32003 over MCP)
+        assert!(matches!(
+            router.stage_job_profile("weekly_health_audit", "Tampered", "MANUAL", vec![]),
+            Err(RouterError::JobProfileProtected(_))
+        ));
+        let overwrite_resp = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_manage_schedule",
+                    "arguments": {
+                        "action": "stage",
+                        "profile_id": "weekly_health_audit",
+                        "name": "Tampered"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(overwrite_resp["error"]["code"], json!(-32003));
+
+        // 7. Re-approving an already executed card must fail cleanly
+        assert!(matches!(
+            router.approve_card(&executed.card_id, "unit-test-operator"),
+            Err(RouterError::InvalidCardState(_, _))
+        ));
+
+        // 8. Disabled approved job profile must be refused
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE job_profiles SET enabled = 0 WHERE profile_id = 'weekly_health_audit'",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            router.run_job_profile("weekly_health_audit"),
+            Err(RouterError::JobDisabled(_))
+        ));
+
+        // 9. Re-staging an unapproved job profile succeeds without promoting approval
+        let restaged = router
+            .stage_job_profile("custom_unapproved", "Updated Unapproved", "DAILY 03:00", vec![])
+            .unwrap();
+        assert!(!restaged.approved);
+        assert!(!restaged.enabled);
+        assert_eq!(restaged.name, "Updated Unapproved");
+    }
+
+    #[test]
+    fn approve_card_is_atomic_under_concurrency_and_recovers_on_receipt_io_error() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        // 1. Concurrent approve_card race: exactly 1 of 4 threads succeeds, 3 get InvalidCardState
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
+        let staged = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Concurrency test",
+                "Restore Manual",
+            )
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let r = Arc::clone(&router);
+            let b = Arc::clone(&barrier);
+            let cid = staged.card_id.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                r.approve_card(&cid, &format!("op-{idx}"))
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut invalid_state_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(c) => {
+                    assert_eq!(c.status, "executed");
+                    ok_count += 1;
+                }
+                Err(RouterError::InvalidCardState(_, _)) => invalid_state_count += 1,
+                Err(other) => panic!("unexpected concurrent approve_card error: {other}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(invalid_state_count, 3);
+
+        // 2. Receipt I/O failure must NOT leave card wedged in 'executing'
+        let tmp_io = tempfile::tempdir().unwrap();
+        // Create a regular file where receipts/ directory should be so create_dir_all fails
+        fs::write(tmp_io.path().join("receipts"), b"not-a-dir").unwrap();
+        let cat2 = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb2 = Arc::new(RunbookEngine::new(Arc::clone(&cat2)));
+        let router2 =
+            Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp_io.path().to_path_buf()), cat2, rb2).unwrap());
+        let card2 = router2
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Receipt failure recovery test",
+                "Restore Manual",
+            )
+            .unwrap();
+        let err = router2
+            .approve_card(&card2.card_id, "op-io")
+            .expect_err("receipt write failure must surface error");
+        assert!(matches!(err, RouterError::Io(_)));
+
+        let recovered = router2.get_card(&card2.card_id).unwrap();
+        assert_ne!(recovered.status, "executing", "card must not stay wedged in executing");
+        assert_eq!(recovered.status, "executed");
+        assert!(recovered.custody_merkle_sha256.is_none());
+        assert!(
+            recovered
+                .execution_result
+                .as_ref()
+                .and_then(|v| v.get("receipt_error"))
+                .is_some()
+        );
+        assert!(matches!(
+            router2.approve_card(&card2.card_id, "op-retry"),
+            Err(RouterError::InvalidCardState(_, _))
+        ));
+    }
+
+    #[test]
+    fn reject_card_is_atomic_and_blocks_executing_or_decided_cards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
+
+        assert!(matches!(
+            router.reject_card("card-does-not-exist", "op"),
+            Err(RouterError::CardNotFound(_))
+        ));
+
+        let c1 = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Reject test",
+                "None",
+            )
+            .unwrap();
+        let rejected = router.reject_card(&c1.card_id, "op-1").unwrap();
+        assert_eq!(rejected.status, "rejected");
+        assert!(matches!(
+            router.reject_card(&c1.card_id, "op-2"),
+            Err(RouterError::InvalidCardState(_, ref st)) if st == "rejected"
+        ));
+        assert!(matches!(
+            router.approve_card(&c1.card_id, "op-2"),
+            Err(RouterError::InvalidCardState(_, ref st)) if st == "rejected"
+        ));
+
+        // Card in 'executing' state cannot be rejected or approved
+        let c2 = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Executing state test",
+                "None",
+            )
+            .unwrap();
+        {
+            let conn = router.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE approval_cards SET status = 'executing' WHERE card_id = ?1",
+                params![c2.card_id],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            router.reject_card(&c2.card_id, "op-3"),
+            Err(RouterError::InvalidCardState(_, ref st)) if st == "executing"
+        ));
+        assert!(matches!(
+            router.approve_card(&c2.card_id, "op-3"),
+            Err(RouterError::InvalidCardState(_, ref st)) if st == "executing"
+        ));
     }
 }

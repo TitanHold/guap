@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub const DEFAULT_LLAMA_ENDPOINT: &str = "http://127.0.0.1:9931/v1/chat/completions";
+const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -96,6 +97,9 @@ struct ParsedLoopbackUrl {
 
 fn parse_loopback_http_url(raw: &str) -> Result<ParsedLoopbackUrl, LlmError> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.bytes().any(|b| !(0x21..=0x7E).contains(&b) || b == b'#') {
+        return Err(LlmError::InvalidEndpoint(trimmed.to_string()));
+    }
     let rest = trimmed
         .strip_prefix("http://")
         .ok_or_else(|| LlmError::InvalidEndpoint(trimmed.to_string()))?;
@@ -105,21 +109,31 @@ fn parse_loopback_http_url(raw: &str) -> Result<ParsedLoopbackUrl, LlmError> {
         None => (rest, "/"),
     };
 
+    if authority.is_empty() || !path.starts_with('/') || path.bytes().any(|b| !(0x21..=0x7E).contains(&b) || b == b'#')
+    {
+        return Err(LlmError::InvalidEndpoint(trimmed.to_string()));
+    }
+
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let end = bracketed
             .find(']')
             .ok_or_else(|| LlmError::InvalidEndpoint(trimmed.to_string()))?;
         let h = &bracketed[..end];
         let after = &bracketed[end + 1..];
-        let p = if let Some(port_str) = after.strip_prefix(':') {
+        let p = if after.is_empty() {
+            80
+        } else if let Some(port_str) = after.strip_prefix(':') {
             port_str
                 .parse::<u16>()
                 .map_err(|_| LlmError::InvalidEndpoint(trimmed.to_string()))?
         } else {
-            80
+            return Err(LlmError::InvalidEndpoint(trimmed.to_string()));
         };
         (h.to_string(), p)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(LlmError::InvalidEndpoint(trimmed.to_string()));
+        }
         let p = p_str
             .parse::<u16>()
             .map_err(|_| LlmError::InvalidEndpoint(trimmed.to_string()))?;
@@ -127,6 +141,10 @@ fn parse_loopback_http_url(raw: &str) -> Result<ParsedLoopbackUrl, LlmError> {
     } else {
         (authority.to_string(), 80)
     };
+
+    if port == 0 {
+        return Err(LlmError::InvalidEndpoint(trimmed.to_string()));
+    }
 
     let is_loopback = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
     if !is_loopback {
@@ -141,12 +159,23 @@ fn parse_loopback_http_url(raw: &str) -> Result<ParsedLoopbackUrl, LlmError> {
 }
 
 fn derive_models_url(chat_endpoint: &str) -> String {
-    if let Some(prefix) = chat_endpoint.strip_suffix("/chat/completions") {
+    let base = chat_endpoint.trim().trim_end_matches('/');
+    if let Some(prefix) = base.strip_suffix("/chat/completions") {
         format!("{prefix}/models")
-    } else if let Some(prefix) = chat_endpoint.strip_suffix('/') {
-        format!("{prefix}/v1/models")
+    } else if base.ends_with("/v1/models") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/models")
     } else {
-        format!("{chat_endpoint}/models")
+        format!("{base}/v1/models")
+    }
+}
+
+fn format_host_header(url: &ParsedLoopbackUrl) -> String {
+    if url.host.contains(':') {
+        format!("[{}]:{}", url.host, url.port)
+    } else {
+        format!("{}:{}", url.host, url.port)
     }
 }
 
@@ -156,11 +185,10 @@ fn http_request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), LlmError> {
-    let addr_spec = if url.host.contains(':') {
-        format!("[{}]:{}", url.host, url.port)
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(LlmError::InvalidEndpoint(format!("invalid HTTP method '{method}'")));
+    }
+    let addr_spec = format_host_header(url);
 
     let addrs: Vec<SocketAddr> = addr_spec
         .to_socket_addrs()
@@ -178,18 +206,17 @@ fn http_request(
     let _ = stream.set_write_timeout(Some(timeout));
 
     let payload = body.unwrap_or(&[]);
+    let host_header = format_host_header(url);
     let req_head = if body.is_some() {
         format!(
-            "{method} {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             url.path,
-            url.host,
-            url.port,
             payload.len()
         )
     } else {
         format!(
-            "{method} {} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            url.path, url.host, url.port
+            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            url.path
         )
     };
 
@@ -213,6 +240,11 @@ fn http_request(
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
+                if raw.len() > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(LlmError::MalformedResponse(
+                        "HTTP response exceeded 32 MiB safety limit".to_string(),
+                    ));
+                }
                 if expected_total.is_none()
                     && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
                 {
@@ -305,6 +337,14 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, LlmError> {
 
 /// Probe whether local `llama-server` is online and list loaded model IDs.
 pub fn probe_local_llama_server(chat_endpoint: &str, timeout: Duration) -> LlmServerProbe {
+    if let Err(e) = parse_loopback_http_url(chat_endpoint) {
+        return LlmServerProbe {
+            reachable: false,
+            endpoint: chat_endpoint.to_string(),
+            loaded_models: Vec::new(),
+            error: Some(e.to_string()),
+        };
+    }
     let models_url = derive_models_url(chat_endpoint);
     let parsed = match parse_loopback_http_url(&models_url) {
         Ok(u) => u,
@@ -485,6 +525,10 @@ impl LocalAdminAgent {
     }
 
     pub fn ask(&self, question: &str) -> Result<AgentSessionResult, LlmError> {
+        // Validate the configured endpoint BEFORE attempting bundled llama-server fallback
+        // so non-loopback or malformed URLs always fail explicitly instead of silently falling back.
+        let _ = parse_loopback_http_url(&self.config.chat_endpoint)?;
+
         let mut active_endpoint = self.config.chat_endpoint.clone();
         let mut initial_probe = probe_local_llama_server(&active_endpoint, Duration::from_secs(2));
         let _bundled_guard = if !initial_probe.reachable {
@@ -718,6 +762,100 @@ mod tests {
 
         assert!(parse_loopback_http_url("http://127.0.0.1:9931/v1/chat/completions").is_ok());
         assert!(parse_loopback_http_url("http://localhost:9931/v1/chat/completions").is_ok());
+        let ipv6 = parse_loopback_http_url("http://[::1]:9931/v1/chat/completions").expect("valid IPv6 loopback");
+        assert_eq!(format_host_header(&ipv6), "[::1]:9931");
+
+        // Reject HTTP CRLF smuggling, whitespace, fragments, unbracketed IPv6, port 0, and malformed IPv6 authority
+        assert!(parse_loopback_http_url("http://127.0.0.1:9931/v1/x\r\nHost: evil").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:9931/v1/x HTTP/1.1").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:9931/v1/x#frag").is_err());
+        assert!(parse_loopback_http_url("http://[::1]garbage/v1/chat/completions").is_err());
+        assert!(parse_loopback_http_url("http://::1:9931/v1/chat/completions").is_err());
+        assert!(parse_loopback_http_url("http://127.0.0.1:0/v1/chat/completions").is_err());
+
+        assert_eq!(
+            derive_models_url("http://127.0.0.1:9931"),
+            "http://127.0.0.1:9931/v1/models"
+        );
+        assert_eq!(
+            derive_models_url("http://127.0.0.1:9931/"),
+            "http://127.0.0.1:9931/v1/models"
+        );
+        assert_eq!(
+            derive_models_url("http://127.0.0.1:9931/v1"),
+            "http://127.0.0.1:9931/v1/models"
+        );
+        assert_eq!(
+            derive_models_url("http://127.0.0.1:9931/v1/"),
+            "http://127.0.0.1:9931/v1/models"
+        );
+        assert_eq!(
+            derive_models_url("http://127.0.0.1:9931/v1/chat/completions/"),
+            "http://127.0.0.1:9931/v1/models"
+        );
+        assert_eq!(
+            derive_models_url("http://[::1]:9931/v1/chat/completions"),
+            "http://[::1]:9931/v1/models"
+        );
+
+        // LocalAdminAgent::ask must immediately refuse non-loopback or CRLF endpoints before any fallback
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
+
+        let non_loopback_agent = LocalAdminAgent::new(
+            LlmClientConfig {
+                chat_endpoint: "http://api.openai.com/v1/chat/completions".to_string(),
+                model: "auto".to_string(),
+                max_steps: 2,
+                timeout: Duration::from_secs(2),
+                fast_mode: true,
+            },
+            Arc::clone(&router),
+        );
+        assert!(matches!(
+            non_loopback_agent.ask("hello"),
+            Err(LlmError::NonLoopbackEndpoint(_))
+        ));
+
+        let crlf_agent = LocalAdminAgent::new(
+            LlmClientConfig {
+                chat_endpoint: "http://127.0.0.1:9931/v1/chat\r\nX-Evil: 1".to_string(),
+                model: "auto".to_string(),
+                max_steps: 2,
+                timeout: Duration::from_secs(2),
+                fast_mode: true,
+            },
+            router,
+        );
+        assert!(matches!(crlf_agent.ask("hello"), Err(LlmError::InvalidEndpoint(_))));
+
+        // Verify bracketed IPv6 Host header on wire when IPv6 loopback is available
+        if let Ok(listener) = TcpListener::bind("[::1]:0") {
+            let port = listener.local_addr().unwrap().port();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap();
+                let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = br#"{"data":[{"id":"ipv6-test-model"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                req_text
+            });
+            let probe = probe_local_llama_server(
+                &format!("http://[::1]:{port}/v1/chat/completions"),
+                Duration::from_secs(2),
+            );
+            let raw_req = handle.join().unwrap();
+            assert!(probe.reachable);
+            assert!(raw_req.contains(&format!("Host: [::1]:{port}\r\n")));
+        }
     }
 
     fn drain_http_request(stream: &mut TcpStream) {

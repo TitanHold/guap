@@ -1,11 +1,12 @@
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
 use guap_catalog::{KNOWN_SUITES, SuiteCatalog};
 use guap_export::{
     CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
-    sha256_hex, sha512_hex, write_custody_manifest_json,
+    hash_file_streaming, write_custody_manifest_json,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -194,8 +195,15 @@ pub fn create_portable_bundle(
             if let Some(root) = ws_root
                 && let Some(spec) = KNOWN_SUITES.iter().find(|s| s.suite_id == suite.suite_id)
             {
-                let meta_src = root.join(spec.repo_dir).join("metadata.json");
-                if meta_src.is_file() {
+                let candidates: Vec<PathBuf> = if spec.suite_id == "mail2mail" {
+                    vec![
+                        root.join(spec.repo_dir).join("metadata.json"),
+                        root.join("all2pst").join("metadata.json"),
+                    ]
+                } else {
+                    vec![root.join(spec.repo_dir).join("metadata.json")]
+                };
+                if let Some(meta_src) = candidates.into_iter().find(|p| p.is_file()) {
                     let meta_rel = PathBuf::from("suites").join(&suite.suite_id).join("metadata.json");
                     fs::copy(&meta_src, out_dir.join(&meta_rel))?;
                     staged_rel_paths.push(meta_rel);
@@ -300,14 +308,14 @@ pub fn create_portable_bundle(
 
     let mut leaves = Vec::with_capacity(staged_rel_paths.len());
     for (idx, rel) in staged_rel_paths.iter().enumerate() {
-        let bytes = fs::read(out_dir.join(rel))?;
+        let (size_bytes, digest_256, digest_512) = hash_file_streaming(&out_dir.join(rel))?;
         let norm_rel = rel.to_string_lossy().replace('\\', "/");
         leaves.push(CustodyLeaf {
             index: idx,
             path: norm_rel,
-            size_bytes: bytes.len() as u64,
-            sha256: sha256_hex(&bytes),
-            sha512: sha512_hex(&bytes),
+            size_bytes,
+            sha256: digest_256,
+            sha512: digest_512,
         });
     }
 
@@ -326,6 +334,103 @@ pub fn create_portable_bundle(
     })
 }
 
+fn validate_safe_relative_leaf_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        return Err(format!("unsafe manifest path '{raw}'"));
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "unsafe traversal/non-normal component in manifest path '{raw}'"
+            ));
+        }
+        if seg.contains(':') {
+            return Err(format!("unsafe drive/stream-prefixed manifest path '{raw}'"));
+        }
+    }
+    let rel = Path::new(raw);
+    let mut normalized = PathBuf::new();
+    let mut count = 0usize;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.contains(':') {
+                    return Err(format!("unsafe drive/stream-prefixed manifest path '{raw}'"));
+                }
+                normalized.push(seg);
+                count += 1;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                return Err(format!(
+                    "unsafe traversal/non-normal component in manifest path '{raw}'"
+                ));
+            }
+        }
+    }
+    if count == 0 {
+        return Err(format!("empty manifest path '{raw}'"));
+    }
+    Ok(normalized)
+}
+
+fn ensure_no_symlink_components(bundle_dir: &Path, rel: &Path, raw_label: &str) -> Result<(), String> {
+    let mut current = bundle_dir.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(comp) = comps.next() {
+        current.push(comp);
+        let is_last = comps.peek().is_none();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!("{raw_label}: symlinks are forbidden in portable bundle"));
+            }
+            Ok(meta) => {
+                if is_last && !meta.is_file() {
+                    return Err(format!("{raw_label}: manifest entry is not a regular file"));
+                }
+                if !is_last && !meta.is_dir() {
+                    return Err(format!("{raw_label}: parent component is not a directory"));
+                }
+            }
+            Err(_) => {
+                return Err(format!("{raw_label}: file missing"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_bundle_disk_files(bundle_dir: &Path, rel_prefix: &Path, out: &mut BTreeSet<String>) -> anyhow::Result<()> {
+    let dir = if rel_prefix.as_os_str().is_empty() {
+        bundle_dir.to_path_buf()
+    } else {
+        bundle_dir.join(rel_prefix)
+    };
+    let entries = fs::read_dir(&dir).with_context(|| format!("failed reading bundle directory {}", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res?;
+        let fname = entry.file_name();
+        let rel = if rel_prefix.as_os_str().is_empty() {
+            PathBuf::from(&fname)
+        } else {
+            rel_prefix.join(&fname)
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if norm == "state" || norm.starts_with("state/") || norm == "portable-manifest.custody.json" {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.file_type().is_symlink() {
+            out.insert(norm);
+        } else if meta.is_dir() {
+            collect_bundle_disk_files(bundle_dir, &rel, out)?;
+        } else {
+            out.insert(norm);
+        }
+    }
+    Ok(())
+}
+
 /// Cryptographically verify every file and the dual SHA-256/SHA-512 Merkle roots of a `guap-portable` directory.
 pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyReport> {
     let manifest_path = bundle_dir.join("portable-manifest.custody.json");
@@ -336,25 +441,69 @@ pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyR
     let mut mismatches = Vec::new();
     let mut sha256_leaves = Vec::with_capacity(manifest.leaves.len());
     let mut sha512_leaves = Vec::with_capacity(manifest.leaves.len());
+    let mut expected_paths = BTreeSet::new();
+    let mut counted_bytes: u64 = 0;
+
+    if manifest.artifact_count != manifest.leaves.len() {
+        mismatches.push(format!(
+            "artifact_count mismatch: manifest declares {}, found {} leaves",
+            manifest.artifact_count,
+            manifest.leaves.len()
+        ));
+    }
 
     for leaf in &manifest.leaves {
-        let target = bundle_dir.join(Path::new(&leaf.path));
-        match fs::read(&target) {
-            Ok(bytes) => {
-                let actual_256 = sha256_hex(&bytes);
-                let actual_512 = sha512_hex(&bytes);
-                if bytes.len() as u64 != leaf.size_bytes || actual_256 != leaf.sha256 || actual_512 != leaf.sha512 {
+        let rel = match validate_safe_relative_leaf_path(&leaf.path) {
+            Ok(p) => p,
+            Err(reason) => {
+                mismatches.push(reason);
+                sha256_leaves.push(String::new());
+                sha512_leaves.push(String::new());
+                continue;
+            }
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        if !expected_paths.insert(norm) {
+            mismatches.push(format!("{}: duplicate manifest entry", leaf.path));
+        }
+
+        if let Err(reason) = ensure_no_symlink_components(bundle_dir, &rel, &leaf.path) {
+            mismatches.push(reason);
+            sha256_leaves.push(String::new());
+            sha512_leaves.push(String::new());
+            continue;
+        }
+
+        let target = bundle_dir.join(&rel);
+
+        match hash_file_streaming(&target) {
+            Ok((size_bytes, actual_256, actual_512)) => {
+                counted_bytes = counted_bytes.saturating_add(size_bytes);
+                if size_bytes != leaf.size_bytes || actual_256 != leaf.sha256 || actual_512 != leaf.sha512 {
                     mismatches.push(format!("{}: hash or size mismatch", leaf.path));
                 }
                 sha256_leaves.push(actual_256);
                 sha512_leaves.push(actual_512);
             }
             Err(_) => {
-                mismatches.push(format!("{}: file missing", leaf.path));
+                mismatches.push(format!("{}: file unreadable", leaf.path));
                 sha256_leaves.push(String::new());
                 sha512_leaves.push(String::new());
             }
         }
+    }
+
+    if counted_bytes != manifest.total_bytes {
+        mismatches.push(format!(
+            "total_bytes mismatch: manifest declares {}, verified {}",
+            manifest.total_bytes, counted_bytes
+        ));
+    }
+
+    let mut disk_files = BTreeSet::new();
+    collect_bundle_disk_files(bundle_dir, Path::new(""), &mut disk_files)?;
+    for extra in disk_files.difference(&expected_paths) {
+        mismatches.push(format!("{extra}: unmanifested extra file present in bundle"));
     }
 
     let actual_merkle_256 = compute_merkle_root_sha256(&sha256_leaves);
@@ -426,5 +575,118 @@ mod tests {
         let bad = verify_portable_bundle(&out_dir).unwrap();
         assert!(!bad.verified);
         assert!(!bad.mismatches.is_empty());
+
+        // Restore valid DLL, then drop an unmanifested side-loaded DLL -> must fail verification
+        fs::write(out_dir.join("llm").join("ggml-base.dll"), b"ggml-base").unwrap();
+        assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+        fs::write(out_dir.join("llm").join("evil-sideload.dll"), b"evil").unwrap();
+        let sideload = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!sideload.verified);
+        assert!(sideload.mismatches.iter().any(|m| m.contains("evil-sideload.dll")));
+        fs::remove_file(out_dir.join("llm").join("evil-sideload.dll")).unwrap();
+
+        // Path traversal / absolute / inner dot / empty segment / ADS paths in manifest must be rejected
+        assert!(validate_safe_relative_leaf_path("../escape.txt").is_err());
+        assert!(validate_safe_relative_leaf_path("/etc/passwd").is_err());
+        assert!(validate_safe_relative_leaf_path("C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_safe_relative_leaf_path(r"llm\..\evil.dll").is_err());
+        assert!(validate_safe_relative_leaf_path("llm/./ggml-base.dll").is_err());
+        assert!(validate_safe_relative_leaf_path("llm//ggml-base.dll").is_err());
+        assert!(validate_safe_relative_leaf_path("llm/ggml-base.dll:ads").is_err());
+        assert!(validate_safe_relative_leaf_path("llm/ggml-base.dll").is_ok());
+    }
+
+    #[test]
+    fn verify_portable_bundle_rejects_manifest_tampering_duplicates_traversal_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Multi-chunk (> 64 KiB) GGUF file verifies streaming hashing end-to-end
+        let gguf_path = tmp.path().join("chunked.gguf");
+        let gguf_data: Vec<u8> = (0..140_000usize).map(|i| (i % 251) as u8).collect();
+        fs::write(&gguf_path, &gguf_data).unwrap();
+
+        let out_dir = tmp.path().join("bundle");
+        let cat = SuiteCatalog::discover(CatalogConfig::offline());
+        create_portable_bundle(&cat, &out_dir, None, None, Some(&gguf_path), false).unwrap();
+        assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+
+        let manifest_path = out_dir.join("portable-manifest.custody.json");
+        let orig_manifest_raw = fs::read_to_string(&manifest_path).unwrap();
+        let orig_manifest: CustodyManifest = serde_json::from_str(&orig_manifest_raw).unwrap();
+
+        // 1. Tampered artifact_count
+        let mut bad_count = orig_manifest.clone();
+        bad_count.artifact_count += 1;
+        write_custody_manifest_json(&bad_count, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(rep.mismatches.iter().any(|m| m.contains("artifact_count mismatch")));
+
+        // 2. Tampered total_bytes
+        let mut bad_bytes = orig_manifest.clone();
+        bad_bytes.total_bytes += 42;
+        write_custody_manifest_json(&bad_bytes, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(rep.mismatches.iter().any(|m| m.contains("total_bytes mismatch")));
+
+        // 3. Duplicate leaf path (even if Merkle root and counts were recalculated by attacker)
+        let mut dup_leaves = orig_manifest.leaves.clone();
+        dup_leaves.push(orig_manifest.leaves[0].clone());
+        let dup_manifest = build_custody_manifest("guap.portable.bundle", "0.1.0", dup_leaves);
+        write_custody_manifest_json(&dup_manifest, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(rep.mismatches.iter().any(|m| m.contains("duplicate manifest entry")));
+
+        // 4. Traversal leaf path pointing outside bundle
+        let outside = tmp.path().join("outside_secret.txt");
+        fs::write(&outside, b"secret").unwrap();
+        let (sz, s256, s512) = hash_file_streaming(&outside).unwrap();
+        let mut trav_leaves = orig_manifest.leaves.clone();
+        trav_leaves.push(CustodyLeaf {
+            index: trav_leaves.len(),
+            path: "../outside_secret.txt".to_string(),
+            size_bytes: sz,
+            sha256: s256,
+            sha512: s512,
+        });
+        let trav_manifest = build_custody_manifest("guap.portable.bundle", "0.1.0", trav_leaves);
+        write_custody_manifest_json(&trav_manifest, &manifest_path).unwrap();
+        let rep = verify_portable_bundle(&out_dir).unwrap();
+        assert!(!rep.verified);
+        assert!(rep.mismatches.iter().any(|m| m.contains("unsafe traversal")));
+
+        // Restore valid manifest
+        fs::write(&manifest_path, &orig_manifest_raw).unwrap();
+        assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+
+        // 5. Symlinked file and symlinked parent directory must be rejected without following
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Replace manifest-tracked file with symlink to outside file
+            let readme_path = out_dir.join("llm").join("README.txt");
+            let readme_backup = fs::read(&readme_path).unwrap();
+            fs::remove_file(&readme_path).unwrap();
+            symlink(&outside, &readme_path).unwrap();
+            let rep = verify_portable_bundle(&out_dir).unwrap();
+            assert!(!rep.verified);
+            assert!(rep.mismatches.iter().any(|m| m.contains("symlinks are forbidden")));
+            fs::remove_file(&readme_path).unwrap();
+            fs::write(&readme_path, &readme_backup).unwrap();
+            assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+
+            // Replace intermediate directory `llm` with symlink to an external mirror dir
+            let external_llm = tmp.path().join("external_llm");
+            fs::rename(out_dir.join("llm"), &external_llm).unwrap();
+            symlink(&external_llm, out_dir.join("llm")).unwrap();
+            let rep = verify_portable_bundle(&out_dir).unwrap();
+            assert!(!rep.verified);
+            assert!(rep.mismatches.iter().any(|m| m.contains("symlinks are forbidden")));
+            fs::remove_file(out_dir.join("llm")).unwrap();
+            fs::rename(&external_llm, out_dir.join("llm")).unwrap();
+            assert!(verify_portable_bundle(&out_dir).unwrap().verified);
+        }
     }
 }
