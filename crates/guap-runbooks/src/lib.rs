@@ -11,10 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+pub mod usb_offline_triage;
+
+pub use usb_offline_triage::{StepResult, USB_OFFLINE_TRIAGE_RUNBOOK_ID, UsbOfflineTriageRunbook};
+
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use chrono::{DateTime, Utc};
-use guap_catalog::{SuiteCatalog, ToolExecMode};
+use guap_catalog::{SuiteCatalog, TargetContext, ToolExecMode};
 use guap_export::{
     CustodyLeaf, CustodyManifest, ExportFormat, ExportOptions, build_custody_manifest, export_table, sha256_hex,
     sha512_hex, write_custody_manifest_json,
@@ -544,6 +548,57 @@ impl RunbookEngine {
             exported_report_path,
             exported_manifest_path,
         })
+    }
+
+    /// Execute Runbook #7 (`usb_offline_triage`) against a [`TargetContext`] and optionally export a report.
+    pub fn execute_usb_offline_triage(
+        &self,
+        context: TargetContext,
+        export_dir: Option<&Path>,
+        export_format: ExportFormat,
+    ) -> Result<RunbookReport, RunbookError> {
+        let started = Instant::now();
+        let mut runbook = UsbOfflineTriageRunbook::new(context);
+        let _ = runbook.execute_all();
+        let total_duration_ms = started.elapsed().as_millis() as u64;
+
+        let mut exported_report_path = None;
+        let mut exported_manifest_path = None;
+        let mut report = runbook.to_runbook_report(&self.catalog, total_duration_ms, None, None)?;
+
+        if let Some(dir) = export_dir {
+            fs::create_dir_all(dir)?;
+            let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stamp = report.executed_at.format("%Y%m%dT%H%M%S%3fZ");
+            let report_file = dir.join(format!(
+                "{}_{}_{:04}.{}",
+                USB_OFFLINE_TRIAGE_RUNBOOK_ID,
+                stamp,
+                seq,
+                export_format.extension()
+            ));
+            let table = report.to_table_data();
+            let rendered = export_table(
+                &table,
+                export_format,
+                &ExportOptions {
+                    title_override: Some(format!("GUAP Runbook — {}", report.title)),
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    include_detail_json: export_format == ExportFormat::Json,
+                    ..ExportOptions::default()
+                },
+            )?;
+            fs::write(&report_file, &rendered)?;
+            let report_path_str = report_file.display().to_string();
+            let manifest_path = PathBuf::from(format!("{report_path_str}.custody.json"));
+            write_custody_manifest_json(&report.custody, &manifest_path)?;
+            exported_report_path = Some(report_path_str);
+            exported_manifest_path = Some(manifest_path.display().to_string());
+        }
+
+        report.exported_report_path = exported_report_path;
+        report.exported_manifest_path = exported_manifest_path;
+        Ok(report)
     }
 
     fn run_step(&self, step: &RunbookStepSpec) -> StepFinding {

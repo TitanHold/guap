@@ -3,11 +3,27 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::Parser;
-use guap_catalog::{CatalogConfig, SuiteCatalog};
+use clap::{Parser, ValueEnum};
+use guap_catalog::{CatalogConfig, SuiteCatalog, TargetProfile};
 use guap_router::{RouterConfig, RouterEngine};
 use guap_runbooks::RunbookEngine;
 use tracing_subscriber::EnvFilter;
+
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum McpProfile {
+    #[default]
+    LiveHost,
+    UsbForensics,
+}
+
+impl From<McpProfile> for TargetProfile {
+    fn from(value: McpProfile) -> Self {
+        match value {
+            McpProfile::LiveHost => Self::LiveHost,
+            McpProfile::UsbForensics => Self::UsbForensics,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,6 +39,14 @@ struct Args {
     /// Run in deterministic offline synthetic fixture mode
     #[arg(long)]
     offline: bool,
+
+    /// Operational execution profile (`live-host` or `usb-forensics`)
+    #[arg(long, value_enum, default_value_t = McpProfile::LiveHost)]
+    profile: McpProfile,
+
+    /// Protected read-only evidence root directory
+    #[arg(long, value_name = "PATH")]
+    evidence_root: Option<PathBuf>,
 
     /// Optional sibling workspace root override
     #[arg(long, value_name = "PATH")]
@@ -52,7 +76,13 @@ fn main() -> anyhow::Result<()> {
 
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
-    let mut router_cfg = RouterConfig::default();
+    let mut router_cfg = RouterConfig {
+        target_profile: args.profile.into(),
+        ..RouterConfig::default()
+    };
+    if let Some(ev) = args.evidence_root {
+        router_cfg.protected_roots = vec![ev];
+    }
     if let Some(sd) = args.state_dir {
         router_cfg.state_dir = sd;
     }

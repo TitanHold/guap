@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, bail};
-use guap_catalog::{KNOWN_SUITES, SuiteCatalog};
+use guap_catalog::{KNOWN_SUITES, SuiteCatalog, TargetProfile};
 use guap_export::{
     CustodyLeaf, CustodyManifest, build_custody_manifest, compute_merkle_root_sha256, compute_merkle_root_sha512,
     verify_custody_manifest_strict, write_custody_manifest_json,
@@ -14,9 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
 
+const LIVE_HOST_PROFILE_TOML: &str = include_str!("../../../packaging/profiles/live-host.toml");
+const USB_FORENSICS_PROFILE_TOML: &str = include_str!("../../../packaging/profiles/usb-forensics.toml");
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleSummary {
     pub output_dir: String,
+    #[serde(default)]
+    pub target_profile: TargetProfile,
     pub copied_artifacts: usize,
     pub total_bytes: u64,
     pub suites_bundled: Vec<String>,
@@ -242,6 +247,27 @@ pub fn create_portable_bundle(
     gguf_model: Option<&Path>,
     include_cuda: bool,
 ) -> anyhow::Result<BundleSummary> {
+    create_portable_bundle_with_profile(
+        catalog,
+        out_dir,
+        guap_bin_dir,
+        llama_server_bin,
+        gguf_model,
+        include_cuda,
+        TargetProfile::LiveHost,
+    )
+}
+
+/// Assemble a self-contained portable or Live-Boot-USB bundle for the requested [`TargetProfile`].
+pub fn create_portable_bundle_with_profile(
+    catalog: &SuiteCatalog,
+    out_dir: &Path,
+    guap_bin_dir: Option<&Path>,
+    llama_server_bin: Option<&Path>,
+    gguf_model: Option<&Path>,
+    include_cuda: bool,
+    target_profile: TargetProfile,
+) -> anyhow::Result<BundleSummary> {
     if let Ok(meta) = fs::symlink_metadata(out_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             bail!(
@@ -461,11 +487,24 @@ pub fn create_portable_bundle(
         serde_json::to_vec_pretty(&json!({
             "bundle": "guap-portable",
             "version": env!("CARGO_PKG_VERSION"),
+            "target_profile": target_profile,
+            "forensic_lock": target_profile == TargetProfile::UsbForensics,
             "suites_bundled": suites_bundled,
             "known_suites": known_ids,
         }))?,
     )?;
     staged_rel_paths.push(info_rel);
+
+    if target_profile == TargetProfile::UsbForensics {
+        fs::create_dir_all(out_dir.join("profiles"))?;
+        let live_prof_rel = PathBuf::from("profiles").join("live-host.toml");
+        fs::write(out_dir.join(&live_prof_rel), LIVE_HOST_PROFILE_TOML)?;
+        staged_rel_paths.push(live_prof_rel);
+
+        let usb_prof_rel = PathBuf::from("profiles").join("usb-forensics.toml");
+        fs::write(out_dir.join(&usb_prof_rel), USB_FORENSICS_PROFILE_TOML)?;
+        staged_rel_paths.push(usb_prof_rel);
+    }
 
     // 6. Deterministic sort + dual SHA-256 / SHA-512 Merkle CustodyManifest
     staged_rel_paths.sort();
@@ -484,12 +523,14 @@ pub fn create_portable_bundle(
         });
     }
 
-    let manifest = build_custody_manifest("guap.portable.bundle", env!("CARGO_PKG_VERSION"), leaves);
+    let mut manifest = build_custody_manifest("guap.portable.bundle", env!("CARGO_PKG_VERSION"), leaves);
+    manifest.target_profile = target_profile;
     let manifest_path = out_dir.join("portable-manifest.custody.json");
     write_custody_manifest_json(&manifest, &manifest_path)?;
 
     Ok(BundleSummary {
         output_dir: out_dir.display().to_string(),
+        target_profile,
         copied_artifacts: manifest.artifact_count,
         total_bytes: manifest.total_bytes,
         suites_bundled,

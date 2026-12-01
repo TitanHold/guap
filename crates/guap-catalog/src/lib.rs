@@ -22,6 +22,7 @@ use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
 };
+pub use guap_table::{GuapToolTargetMetadata, OperatingSystem, TargetContext, TargetMode, TargetProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -366,6 +367,8 @@ pub struct IndexedTool {
     pub supports_dry_run_arg: bool,
     pub input_schema: Value,
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub target_metadata: GuapToolTargetMetadata,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -416,6 +419,14 @@ impl SuiteCatalog {
 
     pub fn tools(&self) -> &[IndexedTool] {
         &self.tools
+    }
+
+    /// Returns all indexed tools permitted under the requested [`TargetProfile`].
+    pub fn tools_for_profile(&self, profile: TargetProfile) -> Vec<&IndexedTool> {
+        self.tools
+            .iter()
+            .filter(|tool| tool.target_metadata.is_available_in(profile))
+            .collect()
     }
 
     pub fn total_readonly_tools(&self) -> usize {
@@ -498,6 +509,19 @@ impl SuiteCatalog {
         read_only_only: bool,
         max_results: usize,
     ) -> Vec<&IndexedTool> {
+        self.search_tools_for_profile(query, domain_filter, suite_filter, read_only_only, None, max_results)
+    }
+
+    /// Ranked lazy schema search optionally filtered to tools available in `profile`.
+    pub fn search_tools_for_profile(
+        &self,
+        query: &str,
+        domain_filter: Option<&str>,
+        suite_filter: Option<&str>,
+        read_only_only: bool,
+        profile: Option<TargetProfile>,
+        max_results: usize,
+    ) -> Vec<&IndexedTool> {
         let cap = max_results.clamp(1, 10);
         let q_lower = query.trim().to_ascii_lowercase();
         let tokens: Vec<&str> = q_lower
@@ -508,6 +532,11 @@ impl SuiteCatalog {
         let mut scored: Vec<(i64, usize)> = Vec::new();
         for (idx, tool) in self.tools.iter().enumerate() {
             if read_only_only && !tool.read_only {
+                continue;
+            }
+            if let Some(prof) = profile
+                && !tool.target_metadata.is_available_in(prof)
+            {
                 continue;
             }
             if let Some(dom) = domain_filter
@@ -782,6 +811,9 @@ impl SuiteCatalog {
                     if let Some(indexed) = parse_raw_tool(spec, &raw) {
                         discovered_tools.push(indexed);
                     }
+                }
+                if let Some(ref meta_val) = meta {
+                    enrich_probed_tools_with_metadata(spec, &mut discovered_tools, meta_val);
                 }
                 availability = SuiteAvailability::Ready;
             }
@@ -1514,6 +1546,80 @@ fn infer_read_only(spec: &SuiteSpec, tool_name: &str, raw: &Value) -> (bool, boo
     (false, true)
 }
 
+fn parse_suite_target_defaults(meta: &Value) -> GuapToolTargetMetadata {
+    serde_json::from_value::<GuapToolTargetMetadata>(meta.clone()).unwrap_or_default()
+}
+
+fn parse_tool_target_metadata(
+    item: &Value,
+    suite_defaults: Option<&GuapToolTargetMetadata>,
+    read_only: bool,
+) -> GuapToolTargetMetadata {
+    let target_mode = item
+        .get("target_mode")
+        .and_then(|v| serde_json::from_value::<TargetMode>(v.clone()).ok())
+        .unwrap_or_else(|| suite_defaults.map(|d| d.target_mode).unwrap_or_default());
+
+    let is_mutating = item.get("is_mutating").and_then(Value::as_bool).unwrap_or(!read_only);
+
+    let offline_args = item
+        .get("offline_args")
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .unwrap_or_else(|| {
+            if target_mode == TargetMode::LiveHost {
+                Vec::new()
+            } else {
+                suite_defaults.map(|d| d.offline_args.clone()).unwrap_or_default()
+            }
+        });
+
+    let supported_os = item
+        .get("supported_os")
+        .and_then(|v| serde_json::from_value::<Vec<OperatingSystem>>(v.clone()).ok())
+        .unwrap_or_else(|| suite_defaults.map(|d| d.supported_os.clone()).unwrap_or_default());
+
+    let requires_elevation_live = item
+        .get("requires_elevation_live")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| suite_defaults.map(|d| d.requires_elevation_live).unwrap_or(false));
+
+    let unavailable_reason_offline = match item.get("unavailable_reason_offline") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Null) | Some(Value::String(_)) => None,
+        _ if target_mode == TargetMode::LiveHost => suite_defaults.and_then(|d| d.unavailable_reason_offline.clone()),
+        _ => None,
+    };
+
+    GuapToolTargetMetadata {
+        target_mode,
+        is_mutating,
+        offline_args,
+        supported_os,
+        requires_elevation_live,
+        unavailable_reason_offline,
+    }
+}
+
+fn enrich_probed_tools_with_metadata(spec: &SuiteSpec, probed: &mut [IndexedTool], meta: &Value) {
+    let suite_defaults = parse_suite_target_defaults(meta);
+    let meta_tools = parse_metadata_v2_tools(spec, meta);
+    let mut by_name: BTreeMap<String, GuapToolTargetMetadata> = BTreeMap::new();
+    for entry in meta_tools {
+        by_name.insert(entry.tool_name, entry.target_metadata);
+    }
+    for tool in probed {
+        if let Some(meta_target) = by_name.get(&tool.tool_name) {
+            let mut merged = meta_target.clone();
+            merged.is_mutating = !tool.read_only;
+            tool.target_metadata = merged;
+        } else {
+            let mut fallback = suite_defaults.clone();
+            fallback.is_mutating = !tool.read_only;
+            tool.target_metadata = fallback;
+        }
+    }
+}
+
 fn parse_raw_tool(spec: &SuiteSpec, raw: &Value) -> Option<IndexedTool> {
     let obj = raw.as_object()?;
     let tool_name = obj.get("name")?.as_str()?.trim().to_string();
@@ -1538,6 +1644,7 @@ fn parse_raw_tool(spec: &SuiteSpec, raw: &Value) -> Option<IndexedTool> {
         .is_some_and(|prop| prop.get("type").and_then(Value::as_str) == Some("boolean"));
     let (read_only, destructive) = infer_read_only(spec, &tool_name, raw);
     let keywords = extract_keywords(&tool_name, &description, spec.domain);
+    let target_metadata = parse_tool_target_metadata(raw, None, read_only);
 
     Some(IndexedTool {
         suite_id: spec.suite_id.to_string(),
@@ -1551,11 +1658,13 @@ fn parse_raw_tool(spec: &SuiteSpec, raw: &Value) -> Option<IndexedTool> {
         supports_dry_run_arg,
         input_schema,
         keywords,
+        target_metadata,
     })
 }
 
 fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
     let mut out = Vec::new();
+    let suite_defaults = parse_suite_target_defaults(meta);
     let has_actions = meta
         .get("actions")
         .and_then(Value::as_array)
@@ -1575,6 +1684,8 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
             let read_only = item.get("readOnly").and_then(Value::as_bool).unwrap_or_else(|| {
                 if let Some(mutating) = item.get("mutatingAction").and_then(Value::as_bool) {
                     !mutating
+                } else if let Some(mutating) = item.get("is_mutating").and_then(Value::as_bool) {
+                    !mutating
                 } else if has_actions {
                     true
                 } else {
@@ -1582,6 +1693,7 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 }
             });
             let keywords = extract_keywords(id, &desc, spec.domain);
+            let target_metadata = parse_tool_target_metadata(item, Some(&suite_defaults), read_only);
             out.push(IndexedTool {
                 suite_id: spec.suite_id.to_string(),
                 portal: spec.portal.to_string(),
@@ -1594,6 +1706,7 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 supports_dry_run_arg: item.get("supportsDryRun").and_then(Value::as_bool).unwrap_or(false),
                 input_schema: json!({ "type": "object", "properties": {} }),
                 keywords,
+                target_metadata,
             });
         }
     }
@@ -1618,6 +1731,7 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                 json!({ "type": "boolean", "default": false }),
             );
             let keywords = extract_keywords(id, &desc, spec.domain);
+            let target_metadata = parse_tool_target_metadata(item, Some(&suite_defaults), false);
             out.push(IndexedTool {
                 suite_id: spec.suite_id.to_string(),
                 portal: spec.portal.to_string(),
@@ -1633,6 +1747,7 @@ fn parse_metadata_v2_tools(spec: &SuiteSpec, meta: &Value) -> Vec<IndexedTool> {
                     "properties": Value::Object(props),
                 }),
                 keywords,
+                target_metadata,
             });
         }
     }
@@ -1976,37 +2091,80 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
 
     entries
         .iter()
-        .map(|(name, desc, read_only)| IndexedTool {
-            suite_id: spec.suite_id.to_string(),
-            portal: spec.portal.to_string(),
-            domain: spec.domain.to_string(),
-            qualified_id: format!("{}/{name}", spec.suite_id),
-            tool_name: (*name).to_string(),
-            description: (*desc).to_string(),
-            read_only: *read_only,
-            destructive: !*read_only,
-            supports_dry_run_arg: !*read_only,
-            input_schema: if *read_only {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "filter": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1 }
-                    }
-                })
+        .map(|(name, desc, read_only)| {
+            let target_mode = synthetic_target_mode(spec.suite_id, name, *read_only);
+            let unavailable_reason_offline = if target_mode == TargetMode::LiveHost {
+                Some(format!(
+                    "Tool '{}/{name}' requires live host OS APIs and is unavailable in offline USB forensics mode.",
+                    spec.suite_id
+                ))
             } else {
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "target": { "type": "string" },
-                        "dry_run": { "type": "boolean", "default": false },
-                        "confirm_destructive": { "type": "boolean", "default": false }
-                    }
-                })
-            },
-            keywords: extract_keywords(name, desc, spec.domain),
+                None
+            };
+            let offline_args = if target_mode == TargetMode::LiveHost {
+                Vec::new()
+            } else {
+                vec!["--offline".to_string()]
+            };
+            IndexedTool {
+                suite_id: spec.suite_id.to_string(),
+                portal: spec.portal.to_string(),
+                domain: spec.domain.to_string(),
+                qualified_id: format!("{}/{name}", spec.suite_id),
+                tool_name: (*name).to_string(),
+                description: (*desc).to_string(),
+                read_only: *read_only,
+                destructive: !*read_only,
+                supports_dry_run_arg: !*read_only,
+                input_schema: if *read_only {
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "filter": { "type": "string" },
+                            "limit": { "type": "integer", "minimum": 1 }
+                        }
+                    })
+                } else {
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "target": { "type": "string" },
+                            "dry_run": { "type": "boolean", "default": false },
+                            "confirm_destructive": { "type": "boolean", "default": false }
+                        }
+                    })
+                },
+                keywords: extract_keywords(name, desc, spec.domain),
+                target_metadata: GuapToolTargetMetadata {
+                    target_mode,
+                    is_mutating: !*read_only,
+                    offline_args,
+                    supported_os: vec![OperatingSystem::Windows, OperatingSystem::Linux],
+                    requires_elevation_live: !*read_only,
+                    unavailable_reason_offline,
+                },
+            }
         })
         .collect()
+}
+
+fn synthetic_target_mode(suite_id: &str, tool_name: &str, read_only: bool) -> TargetMode {
+    if !read_only {
+        return TargetMode::LiveHost;
+    }
+    match (suite_id, tool_name) {
+        ("forensics2rust", "posture.defender") => TargetMode::LiveHost,
+        ("forensics2rust", _) => TargetMode::Dual,
+        ("fs2rust", "drive_letter_view" | "disk_smart_view" | "folders_report") => TargetMode::Dual,
+        ("chrome2rust", _) => TargetMode::Dual,
+        ("mail2rust", _) => TargetMode::Dual,
+        ("sys2rust", "startup_entries") => TargetMode::Dual,
+        ("net2rust", "capture.dns") => TargetMode::Dual,
+        ("android2rust", "android2rust_dry_run") => TargetMode::Dual,
+        ("robocopy2rust", "robocopy2rust_validate") => TargetMode::Dual,
+        ("mail2mail", "mail2mail_classify") => TargetMode::Dual,
+        _ => TargetMode::LiveHost,
+    }
 }
 
 fn build_synthetic_call_payload(tool: &IndexedTool, args: &Value, exec_mode: ToolExecMode) -> Value {
@@ -2537,5 +2695,96 @@ for line in sys.stdin:
 
         let full = evaluate_mail2mail_runtime(true, true);
         assert!(full.status_label.starts_with("available"));
+    }
+
+    #[test]
+    fn parses_target_metadata_from_metadata_json_and_filters_by_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_dir = tmp.path().join("sys2rust");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(
+            sys_dir.join("metadata.json"),
+            r#"{
+                "version": "0.2.0",
+                "description": "Sys2Rust test suite",
+                "target_mode": "dual",
+                "supported_os": ["windows", "linux"],
+                "requires_elevation_live": false,
+                "offline_args": ["--offline"],
+                "tools": [
+                    {
+                        "id": "hw_battery",
+                        "readOnly": true,
+                        "summary": "Live battery telemetry",
+                        "target_mode": "live-host",
+                        "is_mutating": false,
+                        "offline_args": [],
+                        "supported_os": ["windows"],
+                        "requires_elevation_live": true,
+                        "unavailable_reason_offline": "Requires live SMBIOS/ACPI battery IOCTL."
+                    },
+                    {
+                        "id": "hive_offline_scan",
+                        "readOnly": true,
+                        "summary": "Offline hive scanner",
+                        "target_mode": "offline-artifact",
+                        "is_mutating": false,
+                        "offline_args": ["--hive", "--evidence-root"],
+                        "supported_os": ["windows", "linux"],
+                        "requires_elevation_live": false,
+                        "unavailable_reason_offline": null
+                    },
+                    {
+                        "id": "pe_inspect",
+                        "readOnly": true,
+                        "summary": "Inspect PE headers (inherits suite dual defaults)"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let cat = SuiteCatalog::discover(CatalogConfig {
+            mode: CatalogMode::Live,
+            workspace_root: Some(tmp.path().to_path_buf()),
+            call_timeout: Duration::from_secs(2),
+            prefer_suite_offline_flag: false,
+            prefer_release_binaries: false,
+        });
+
+        let battery = cat.resolve_tool("sys2rust/hw_battery").unwrap();
+        assert_eq!(battery.target_metadata.target_mode, TargetMode::LiveHost);
+        assert!(battery.target_metadata.requires_elevation_live);
+        assert_eq!(battery.target_metadata.supported_os, vec![OperatingSystem::Windows]);
+        assert!(battery.target_metadata.offline_args.is_empty());
+        assert_eq!(
+            battery.target_metadata.unavailable_reason_offline.as_deref(),
+            Some("Requires live SMBIOS/ACPI battery IOCTL.")
+        );
+
+        let offline_only = cat.resolve_tool("sys2rust/hive_offline_scan").unwrap();
+        assert_eq!(offline_only.target_metadata.target_mode, TargetMode::OfflineArtifact);
+        assert_eq!(
+            offline_only.target_metadata.offline_args,
+            vec!["--hive", "--evidence-root"]
+        );
+        assert_eq!(
+            offline_only.target_metadata.supported_os,
+            vec![OperatingSystem::Windows, OperatingSystem::Linux]
+        );
+
+        let dual = cat.resolve_tool("sys2rust/pe_inspect").unwrap();
+        assert_eq!(dual.target_metadata.target_mode, TargetMode::Dual);
+        assert_eq!(dual.target_metadata.offline_args, vec!["--offline"]);
+
+        let live_tools = cat.tools_for_profile(TargetProfile::LiveHost);
+        assert!(live_tools.iter().any(|t| t.tool_name == "hw_battery"));
+        assert!(live_tools.iter().any(|t| t.tool_name == "pe_inspect"));
+        assert!(!live_tools.iter().any(|t| t.tool_name == "hive_offline_scan"));
+
+        let usb_tools = cat.tools_for_profile(TargetProfile::UsbForensics);
+        assert!(!usb_tools.iter().any(|t| t.tool_name == "hw_battery"));
+        assert!(usb_tools.iter().any(|t| t.tool_name == "pe_inspect"));
+        assert!(usb_tools.iter().any(|t| t.tool_name == "hive_offline_scan"));
     }
 }

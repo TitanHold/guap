@@ -1,0 +1,56 @@
+# ==============================================================================
+# GUAP Active Host Triage & Remediation Profile
+# Path: packaging/profiles/live-host.toml
+# Target Engine: adpaolucci/guap
+# ==============================================================================
+
+[profile]
+name = "live-host"
+version = "1.4.0"
+target_mode = "live-host"
+description = "Active workstation inspection, live telemetry, and interactive remediation profile."
+allow_dual_tools = true
+skip_live_only_tools = false
+
+[policy]
+default_mode = "ReadOnlyOnly"
+allow_approval_cards = true
+approval_db = "./state/guap_state.sqlite"
+require_dry_run_before_stage = true
+enforce_strict_signatures = true
+auto_revoke_stale_cards_hours = 24
+
+[runbooks]
+enabled = [
+  "health_and_security_posture",
+  "slowdown_and_startup_triage",
+  "crash_and_event_postmortem",
+  "storage_and_backup_audit",
+  "network_and_lan_triage",
+  "mail_browser_device_rescue"
+]
+default_runbook = "health_and_security_posture"
+stop_on_first_failure = false
+
+[llm]
+enabled = true
+endpoint = "http://127.0.0.1:9931/v1/chat/completions"
+enforce_loopback = true
+allowed_hosts = ["127.0.0.1", "localhost", "::1"]
+max_router_tokens = 850
+temperature = 0.1
+request_timeout_seconds = 30
+
+[custody]
+hash_algorithms = ["sha256", "sha512"]
+emit_manifest_on_runbook = true
+output_dir = "./custody"
+verify_parent_manifest = true
+record_mount_table = true
+compress_artifacts = false
+
+[ui]
+win32_zero_gpu = true
+iced_renderer = "auto"
+theme = "dark"
+refresh_rate_ms = 1000

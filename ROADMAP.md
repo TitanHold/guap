@@ -155,21 +155,21 @@ GUAP federates **326 MCP tools** (`249` read-only + `77` mutating) across **10 d
 ```
 
 ### Phase 1: Target-Mode Metadata & Capability Classification
-- [ ] Extend `metadata.json` schema across all 10 domain suites with `target_mode` (`live-host` | `offline-artifact` | `dual`), `offline_args`, `supported_os`, `requires_elevation_live`, and `unavailable_reason_offline`.
-- [ ] Extend `guap-catalog` with `TargetMode` parsing and `available_in_profile()` filtering (`live-host` vs. `usb-forensics`).
-- [ ] Update `guap_find_tools` in `guap-router` to label `live-only` tools when running under `usb-forensics` mode.
+- [x] Extend `metadata.json` schema across all 10 domain suites with `target_mode` (`live-host` | `offline-artifact` | `dual`), `offline_args`, `supported_os`, `requires_elevation_live`, and `unavailable_reason_offline`.
+- [x] Extend `guap-catalog` with `TargetMode` parsing and `tools_for_profile()` filtering (`live-host` vs. `usb-forensics`).
+- [x] Update `guap_find_tools` in `guap-router` to label `live-only` tools when running under `usb-forensics` mode.
 - [ ] Render mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced`.
 
 ### Phase 2: `usb-forensics` Profile, Policy Locks & Custody Chaining
-- [ ] Enforce `PolicyMode::ReadOnlyOnly` in `guap-mcp` and `guap-router` when `--profile usb-forensics` is active, returning JSON-RPC `-32003` for `guap_stage_fix`, `guap_manage_schedule`, and mutating suite actions.
+- [x] Enforce `PolicyMode::ReadOnlyOnly` in `guap-mcp` and `guap-router` when `--profile usb-forensics` is active, returning JSON-RPC `-32003` for `guap_stage_fix`, `guap_manage_schedule`, and mutating suite actions.
 - [ ] Add runtime verification confirming read-only mount flags (`ro,noexec,nosuid,nodev`) on `--evidence-root`.
-- [ ] Add write-separation checks in `guap-cli` preventing `--custody-dir` from overlapping with `--evidence-root`.
-- [ ] Integrate pre-boot to post-boot dual SHA-256 + SHA-512 Merkle chain linking via `guap custody chain` and `guap custody verify`.
+- [x] Add write-separation checks in `guap-cli` preventing `--custody-dir` from overlapping with `--evidence-root`.
+- [x] Integrate pre-boot to post-boot dual SHA-256 + SHA-512 Merkle chain linking via `guap custody chain` and `guap custody verify`.
 
 ### Phase 3: Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification
-- [ ] Implement Runbook #7 (`usb_offline_triage`) in `guap-runbooks` (`verify_mounts` -> `parse_sys_hives` -> `audit_event_logs` -> `extract_browser` -> `generate_manifest`).
-- [ ] Implement edge-case status reporting (`VOLUME_ENCRYPTED`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`).
-- [ ] Extend `guap bundle create --profile usb-forensics` and `guap bundle verify` with `live-host.toml` / `usb-forensics.toml` profile layouts.
+- [x] Implement Runbook #7 (`usb_offline_triage`) in `guap-runbooks` (`verify_mounts` -> `parse_sys_hives` -> `audit_event_logs` -> `extract_browser` -> `generate_manifest`).
+- [x] Implement edge-case status reporting (`VOLUME_ENCRYPTED`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`).
+- [x] Extend `guap bundle create --profile usb-forensics` and `guap bundle verify` with `live-host.toml` / `usb-forensics.toml` profile layouts.
 - [ ] Update `guap-iced` and `guap-win32` to display active profile badges and `RO PASS` / `RW ALERT` mount indicators.
 - [ ] Add Tier-4 `guap-e2e` verification checks for catalog parity (`326` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
 

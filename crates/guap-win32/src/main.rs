@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use guap_catalog::{CatalogConfig, SuiteCatalog};
-use guap_gui_win32::{Win32CockpitWindow, Win32TableHostConfig, run_win32_suite};
+use guap_gui_win32::{Win32CockpitWindow, Win32TableHostConfig, run_win32_cockpit, run_win32_suite};
 use guap_mcp::ActionCommand;
 use guap_router::{GuapFlagshipHost, RouterConfig, RouterEngine};
 use guap_runbooks::RunbookEngine;
@@ -17,6 +17,7 @@ use tracing_subscriber::EnvFilter;
 pub struct LaunchArgs {
     pub offline: bool,
     pub light: bool,
+    pub cockpit: bool,
     pub tool: Option<String>,
     pub workspace_root: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
@@ -41,6 +42,7 @@ where
             "--version" | "-V" => return Ok(LaunchAction::Version),
             "--offline" => parsed.offline = true,
             "--light" => parsed.light = true,
+            "--cockpit" => parsed.cockpit = true,
             "--tool" => {
                 let value = iter
                     .next()
@@ -76,6 +78,7 @@ fn help_text() -> &'static str {
      --workspace-root <PATH>  Override sibling GUAP suites root directory\n    \
      --state-dir <PATH>       Override SQLite state & custody directory\n    \
      --light                  Start with light theme instead of dark mode\n    \
+     --cockpit                Launch unified 5-zone Flagship Cockpit UI\n    \
      --tool <TOOL_ID>         Select initial tab (e.g. catalog.suites, router.approvals)\n    \
      -h, --help               Print help and exit\n    \
      -V, --version            Print version and exit"
@@ -189,8 +192,17 @@ fn main() -> anyhow::Result<()> {
         }
         LaunchAction::Run(args) => {
             init_tracing();
-            let (providers, actions) = collect_providers_and_actions(&args)?;
-            run_win32_suite(default_host_config(!args.light), providers, actions)
+            if args.cockpit {
+                let host = build_flagship_host(&args)?;
+                run_win32_cockpit(
+                    host,
+                    GuapShellMode::FlagshipAppliance,
+                    "GUAP — Generalized Utility & Administration Platform (Cockpit)",
+                )
+            } else {
+                let (providers, actions) = collect_providers_and_actions(&args)?;
+                run_win32_suite(default_host_config(!args.light), providers, actions)
+            }
         }
     }
 }
@@ -207,6 +219,7 @@ mod tests {
         let args = LaunchArgs {
             offline: true,
             light: false,
+            cockpit: false,
             tool: Some("runbooks.catalog".to_string()),
             workspace_root: None,
             state_dir: Some(tmp.path().to_path_buf()),
@@ -242,10 +255,18 @@ mod tests {
 
     #[test]
     fn win32_cockpit_mounts_flagship_host_offline() {
+        let parsed = parse_launch_args_from(["--offline", "--cockpit"].into_iter().map(str::to_string)).unwrap();
+        let LaunchAction::Run(parsed_args) = parsed else {
+            panic!("expected LaunchAction::Run");
+        };
+        assert!(parsed_args.offline);
+        assert!(parsed_args.cockpit);
+
         let tmp = tempfile::tempdir().unwrap();
         let args = LaunchArgs {
             offline: true,
             light: false,
+            cockpit: true,
             tool: None,
             workspace_root: None,
             state_dir: Some(tmp.path().to_path_buf()),
@@ -254,5 +275,8 @@ mod tests {
         assert!(cockpit.state().shell.ai_drawer_open);
         assert!(cockpit.state().shell.current_snapshot.is_some());
         assert_eq!(cockpit.host().mail2mail_status().fallback_suite, "mail2rust");
+
+        type RunCockpitFn = fn(GuapFlagshipHost, GuapShellMode, &'static str) -> anyhow::Result<()>;
+        let _fn_ptr: RunCockpitFn = run_win32_cockpit;
     }
 }

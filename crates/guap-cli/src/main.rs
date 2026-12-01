@@ -2,23 +2,45 @@
 
 mod bundle;
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
-use guap_catalog::{CatalogConfig, CatalogMode, SuiteCatalog};
+use clap::{Parser, Subcommand, ValueEnum};
+use guap_catalog::{CatalogConfig, CatalogMode, SuiteCatalog, TargetContext, TargetProfile};
+use guap_export::custody::{
+    CustodyLeaf, CustodyManifest, hash_file_streaming, sha256_hex, sha512_hex, try_build_custody_manifest,
+    verify_custody_manifest, verify_custody_manifest_strict, write_custody_manifest_json,
+};
 use guap_export::{ExportFormat, ExportOptions, export_table};
 use guap_llm::{DEFAULT_LLAMA_ENDPOINT, LlmClientConfig, LocalAdminAgent, probe_local_llama_server};
 use guap_router::{JobProfileStep, RouterConfig, RouterEngine};
-use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine};
+use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, USB_OFFLINE_TRIAGE_RUNBOOK_ID};
 use guap_table::{CellValue, Row, TableData, TableQuery};
 use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Operational execution profile selected via `--profile`.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CliProfile {
+    #[default]
+    LiveHost,
+    UsbForensics,
+}
+
+impl From<CliProfile> for TargetProfile {
+    fn from(profile: CliProfile) -> Self {
+        match profile {
+            CliProfile::LiveHost => Self::LiveHost,
+            CliProfile::UsbForensics => Self::UsbForensics,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -30,6 +52,18 @@ pub struct Cli {
     /// Run against deterministic synthetic offline fixtures (zero child process spawning)
     #[arg(long, global = true)]
     pub offline: bool,
+
+    /// Operational execution profile (`live-host` or `usb-forensics`)
+    #[arg(long, global = true, value_enum, default_value_t = CliProfile::LiveHost)]
+    pub profile: CliProfile,
+
+    /// Read-only evidence source root directory (required for write-separation checks in DFIR workflows)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub evidence_root: Option<PathBuf>,
+
+    /// Writable custody output directory (must never overlap with --evidence-root)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub custody_dir: Option<PathBuf>,
 
     /// Override GUAP sibling suites workspace or portable directory
     #[arg(long, global = true, value_name = "PATH")]
@@ -315,11 +349,96 @@ pub enum CustodyCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Cryptographically verify the entire custody_log hash chain
-    Verify {
+    /// Chain a parent/pre-boot CustodyManifest to a child/post-boot CustodyManifest
+    Chain {
+        /// Parent / baseline CustodyManifest JSON path
+        #[arg(long, alias = "baseline", value_name = "PATH")]
+        parent: Option<PathBuf>,
+        /// Existing child CustodyManifest JSON path to link (optional; builds one from --custody-dir/--evidence-root if omitted)
+        #[arg(long, value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Output path for the chained CustodyManifest JSON
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Optional operator identifier recorded on newly generated manifests
+        #[arg(long)]
+        operator_id: Option<String>,
+        /// Optional case identifier recorded on newly generated manifests
+        #[arg(long)]
+        case_id: Option<String>,
         #[arg(long)]
         json: bool,
     },
+    /// Cryptographically verify the custody_log hash chain or a CustodyManifest parent-child link
+    Verify {
+        /// Optional CustodyManifest JSON file to verify (skips SQLite state_dir)
+        #[arg(long, alias = "chain", value_name = "PATH")]
+        manifest: Option<PathBuf>,
+        /// Optional parent / baseline CustodyManifest JSON file to verify parent-child linkage against
+        #[arg(long, alias = "baseline", value_name = "PATH")]
+        parent: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(canon_base) = fs::canonicalize(p) {
+            let mut out = canon_base;
+            for comp in suffix_rev.into_iter().rev() {
+                match comp {
+                    Component::Normal(s) => out.push(s),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return out;
+        }
+        let Some(name) = p.file_name() else {
+            break;
+        };
+        suffix_rev.push(Component::Normal(name));
+        cur = p.parent();
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Ensures `custody_dir` never overlaps with or resolves inside `evidence_root`.
+pub fn validate_write_separation(evidence_root: &Path, custody_dir: &Path) -> Result<(), String> {
+    if evidence_root.as_os_str().is_empty() || custody_dir.as_os_str().is_empty() {
+        return Err("Invalid empty path for --evidence-root or --custody-dir.".to_string());
+    }
+    let canonical_evidence = canonicalize_or_normalize(evidence_root);
+    let canonical_custody = canonicalize_or_normalize(custody_dir);
+
+    if canonical_custody.starts_with(&canonical_evidence) {
+        return Err(format!(
+            "CRITICAL: Write separation violation! Custody output directory ('{}') cannot reside inside evidence root ('{}').",
+            canonical_custody.display(),
+            canonical_evidence.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn init_tracing() {
@@ -349,8 +468,17 @@ fn build_stack(cli: &Cli) -> anyhow::Result<Arc<RouterEngine>> {
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
 
     let mut router_cfg = RouterConfig::default();
+    let profile: TargetProfile = cli.profile.into();
+    router_cfg.target_profile = profile;
+    if let Some(ref ev) = cli.evidence_root {
+        router_cfg.protected_roots = vec![ev.clone()];
+    }
     if let Some(ref sd) = cli.state_dir {
         router_cfg.state_dir = sd.clone();
+    } else if profile == TargetProfile::UsbForensics
+        && let Some(ref cu) = cli.custody_dir
+    {
+        router_cfg.state_dir = cu.join("state");
     }
     Ok(Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?))
 }
@@ -387,6 +515,43 @@ fn main() -> ExitCode {
 }
 
 pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
+    if let (Some(ev), Some(cu)) = (&cli.evidence_root, &cli.custody_dir) {
+        validate_write_separation(ev, cu).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
+    if let Commands::Custody { action, json: top_json } = &cli.command {
+        match action {
+            Some(CustodyCommand::Chain {
+                parent,
+                manifest,
+                out,
+                operator_id,
+                case_id,
+                json: sub_json,
+            }) => {
+                let as_json = *top_json || *sub_json;
+                return run_custody_chain(
+                    cli,
+                    parent.as_deref(),
+                    manifest.as_deref(),
+                    out.as_deref(),
+                    operator_id.as_deref(),
+                    case_id.as_deref(),
+                    as_json,
+                );
+            }
+            Some(CustodyCommand::Verify {
+                manifest: Some(manifest_path),
+                parent,
+                json: sub_json,
+            }) => {
+                let as_json = *top_json || *sub_json;
+                return run_custody_manifest_verify(manifest_path, parent.as_deref(), as_json);
+            }
+            _ => {}
+        }
+    }
+
     if let Commands::Bundle {
         action: BundleCommand::Verify { dir, json: as_json },
     } = &cli.command
@@ -429,6 +594,7 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "appliance": summary,
+                        "target_profile": router.target_profile(),
                         "local_llm": llm_probe,
                         "suites": router.catalog().suites(),
                     }))?
@@ -436,6 +602,7 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             } else {
                 let host = &summary["host"];
                 println!("GUAP Appliance v{}", env!("CARGO_PKG_VERSION"));
+                println!("  Profile:        {:?}", router.target_profile());
                 println!(
                     "  Host:           {} ({}) · {} logical cores",
                     host["os"].as_str().unwrap_or(""),
@@ -495,10 +662,14 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         } => {
             if let Some(q) = search {
                 let effective_limit = limit.unwrap_or(5);
-                let matches =
-                    router
-                        .catalog()
-                        .search_tools(q, domain.as_deref(), suite.as_deref(), *readonly, effective_limit);
+                let matches = router.catalog().search_tools_for_profile(
+                    q,
+                    domain.as_deref(),
+                    suite.as_deref(),
+                    *readonly,
+                    Some(cli.profile.into()),
+                    effective_limit,
+                );
                 if *as_json {
                     println!("{}", serde_json::to_string_pretty(&matches)?);
                 } else {
@@ -509,10 +680,11 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 }
             } else {
                 let effective_limit = limit.unwrap_or(50);
+                let active_profile: TargetProfile = cli.profile.into();
                 let filtered: Vec<_> = router
                     .catalog()
-                    .tools()
-                    .iter()
+                    .tools_for_profile(active_profile)
+                    .into_iter()
                     .filter(|t| !*readonly || t.read_only)
                     .filter(|t| {
                         domain
@@ -609,8 +781,27 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 } else {
                     ExportFormat::parse(format)?
                 };
-                let target_dir = out_dir.clone().unwrap_or_else(|| router.reports_dir());
-                let report = router.execute_runbook_with_custody(runbook_id, Some(&target_dir), fmt, "guap-cli")?;
+                let target_dir = out_dir
+                    .clone()
+                    .or_else(|| cli.custody_dir.clone())
+                    .unwrap_or_else(|| router.reports_dir());
+                if let Some(ref ev) = cli.evidence_root {
+                    validate_write_separation(ev, &target_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
+                let report = if runbook_id.eq_ignore_ascii_case(USB_OFFLINE_TRIAGE_RUNBOOK_ID) {
+                    let ev_root = cli.evidence_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                    let is_ro = probe_mount_is_readonly(&ev_root);
+                    let ctx = TargetContext {
+                        active_profile: cli.profile.into(),
+                        evidence_root: ev_root,
+                        custody_dir: target_dir.clone(),
+                        is_read_only_mount: is_ro,
+                        elevated_privileges: false,
+                    };
+                    router.execute_usb_offline_triage(ctx, Some(&target_dir), fmt, "guap-cli")?
+                } else {
+                    router.execute_runbook_with_custody(runbook_id, Some(&target_dir), fmt, "guap-cli")?
+                };
                 router.verify_custody_chain()?;
                 if fmt == ExportFormat::Json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -748,7 +939,13 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     }
                 }
             }
-            Some(CustodyCommand::Verify { json: sub_json }) => {
+            Some(CustodyCommand::Chain { .. }) => unreachable!("handled before build_stack"),
+            Some(CustodyCommand::Verify { manifest: Some(_), .. }) => unreachable!("handled before build_stack"),
+            Some(CustodyCommand::Verify {
+                manifest: None,
+                parent: _,
+                json: sub_json,
+            }) => {
                 let as_json = *top_json || *sub_json;
                 let entries = router.list_custody_entries()?;
                 let verify_res = router.verify_custody_chain();
@@ -836,14 +1033,27 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 json: as_json,
             } => {
                 router.verify_custody_chain()?;
-                let summary = bundle::create_portable_bundle(
-                    router.catalog(),
-                    out,
-                    bin_dir.as_deref(),
-                    llama_server.as_deref(),
-                    gguf.as_deref(),
-                    *include_cuda,
-                )?;
+                let profile: TargetProfile = cli.profile.into();
+                let summary = if profile == TargetProfile::LiveHost {
+                    bundle::create_portable_bundle(
+                        router.catalog(),
+                        out,
+                        bin_dir.as_deref(),
+                        llama_server.as_deref(),
+                        gguf.as_deref(),
+                        *include_cuda,
+                    )?
+                } else {
+                    bundle::create_portable_bundle_with_profile(
+                        router.catalog(),
+                        out,
+                        bin_dir.as_deref(),
+                        llama_server.as_deref(),
+                        gguf.as_deref(),
+                        *include_cuda,
+                        profile,
+                    )?
+                };
                 if *as_json {
                     let mut val = serde_json::to_value(&summary)?;
                     if let Some(obj) = val.as_object_mut() {
@@ -856,6 +1066,191 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             }
             BundleCommand::Verify { .. } => unreachable!("handled before build_stack"),
         },
+    }
+    Ok(())
+}
+
+fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string("/proc/mounts") else {
+        return true;
+    };
+    let canon = canonicalize_or_normalize(evidence_root);
+    let canon_str = canon.to_string_lossy();
+    let mut best: Option<(usize, Vec<String>)> = None;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(_dev), Some(mnt), Some(_fs), Some(opts)) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if canon_str == mnt || (mnt != "/" && canon_str.starts_with(&format!("{mnt}/"))) || mnt == "/" {
+            let score = mnt.len();
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, opts.split(',').map(str::to_string).collect()));
+            }
+        }
+    }
+    best.is_some_and(|(_, flags)| flags.iter().any(|f| f == "ro"))
+}
+
+fn read_manifest_json(path: &Path) -> anyhow::Result<CustodyManifest> {
+    let raw = fs::read_to_string(path).map_err(|e| anyhow::anyhow!("failed reading {}: {e}", path.display()))?;
+    let manifest: CustodyManifest = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("invalid CustodyManifest JSON in {}: {e}", path.display()))?;
+    verify_custody_manifest(&manifest)
+        .map_err(|e| anyhow::anyhow!("CustodyManifest integrity check failed for {}: {e}", path.display()))?;
+    Ok(manifest)
+}
+
+fn build_snapshot_custody_manifest(
+    cli: &Cli,
+    operator_id: Option<&str>,
+    case_id: Option<&str>,
+) -> anyhow::Result<CustodyManifest> {
+    let mut leaves = Vec::new();
+    if let Some(ref cu) = cli.custody_dir
+        && cu.is_dir()
+    {
+        let mut files: Vec<PathBuf> = fs::read_dir(cu)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        for (idx, p) in files.iter().enumerate() {
+            let (size_bytes, s256, s512) = hash_file_streaming(p)?;
+            leaves.push(CustodyLeaf {
+                index: idx,
+                path: p.display().to_string(),
+                size_bytes,
+                sha256: s256,
+                sha512: s512,
+            });
+        }
+    }
+    if leaves.is_empty() {
+        let marker_payload = serde_json::to_vec_pretty(&json!({
+            "profile": TargetProfile::from(cli.profile),
+            "evidence_root": cli.evidence_root.as_ref().map(|p| p.display().to_string()),
+            "custody_dir": cli.custody_dir.as_ref().map(|p| p.display().to_string()),
+            "operator_id": operator_id,
+            "case_id": case_id,
+        }))?;
+        leaves.push(CustodyLeaf {
+            index: 0,
+            path: "memory://custody/snapshot.json".to_string(),
+            size_bytes: marker_payload.len() as u64,
+            sha256: sha256_hex(&marker_payload),
+            sha512: sha512_hex(&marker_payload),
+        });
+    }
+    let mut manifest = try_build_custody_manifest("guap.custody.chain", env!("CARGO_PKG_VERSION"), leaves)?;
+    manifest.target_profile = cli.profile.into();
+    Ok(manifest)
+}
+
+fn run_custody_chain(
+    cli: &Cli,
+    parent_path: Option<&Path>,
+    manifest_path: Option<&Path>,
+    out_path: Option<&Path>,
+    operator_id: Option<&str>,
+    case_id: Option<&str>,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    let mut child = if let Some(child_path) = manifest_path {
+        read_manifest_json(child_path)?
+    } else {
+        build_snapshot_custody_manifest(cli, operator_id, case_id)?
+    };
+
+    if let Some(parent_file) = parent_path {
+        let parent = read_manifest_json(parent_file)?;
+        child.chain_from_parent(&parent);
+        if !child.verify_parent_link(&parent) {
+            anyhow::bail!("parent-child CustodyManifest chaining self-check failed");
+        }
+    }
+
+    let destination = out_path
+        .map(Path::to_path_buf)
+        .or_else(|| manifest_path.map(Path::to_path_buf))
+        .or_else(|| {
+            cli.custody_dir.as_ref().map(|cu| {
+                if parent_path.is_some() {
+                    cu.join("chained_custody.json")
+                } else {
+                    cu.join("PreBoot_CustodyManifest.json")
+                }
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("specify --out <PATH>, --manifest <PATH>, or --custody-dir <DIR>"))?;
+
+    if let Some(ref ev) = cli.evidence_root {
+        validate_write_separation(ev, &destination).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+
+    write_custody_manifest_json(&child, &destination)?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "chained": parent_path.is_some(),
+                "out": destination.display().to_string(),
+                "manifest": child,
+            }))?
+        );
+    } else {
+        println!(
+            "CustodyManifest written to {} (sha256: {}, parent_sha256: {})",
+            destination.display(),
+            child.merkle_root_sha256,
+            child.parent_manifest_sha256.as_deref().unwrap_or("none")
+        );
+    }
+    Ok(())
+}
+
+fn run_custody_manifest_verify(manifest_path: &Path, parent_path: Option<&Path>, as_json: bool) -> anyhow::Result<()> {
+    let raw = fs::read_to_string(manifest_path)
+        .map_err(|e| anyhow::anyhow!("failed reading {}: {e}", manifest_path.display()))?;
+    let child: CustodyManifest = serde_json::from_str(&raw)?;
+    verify_custody_manifest_strict(&child)
+        .map_err(|e| anyhow::anyhow!("CustodyManifest strict verification failed: {e}"))?;
+
+    let mut parent_verified = false;
+    if let Some(p_path) = parent_path {
+        let parent = read_manifest_json(p_path)?;
+        if !child.verify_parent_link(&parent) {
+            anyhow::bail!(
+                "CustodyManifest parent-child link mismatch: child ({}) does not match parent ({})",
+                manifest_path.display(),
+                p_path.display()
+            );
+        }
+        parent_verified = true;
+    } else if child.parent_manifest_sha256.is_some() ^ child.parent_manifest_sha512.is_some() {
+        anyhow::bail!("incomplete parent manifest hash link (requires both SHA-256 and SHA-512)");
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "verified": true,
+                "parent_link_verified": parent_verified,
+                "manifest": manifest_path.display().to_string(),
+                "merkle_root_sha256": child.merkle_root_sha256,
+                "parent_manifest_sha256": child.parent_manifest_sha256,
+            }))?
+        );
+    } else {
+        println!(
+            "CustodyManifest VERIFIED ({}; parent_link_verified={}).",
+            manifest_path.display(),
+            parent_verified
+        );
     }
     Ok(())
 }
@@ -1134,5 +1529,149 @@ mod tests {
             let cli = Cli::try_parse_from(argv).unwrap();
             run_cli(&cli).unwrap();
         }
+    }
+
+    #[test]
+    fn cli_write_separation_custody_chain_usb_runbook_and_usb_bundle_work_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence_mnt");
+        let nested_custody = evidence_root.join("custody_inside");
+        let valid_custody = tmp.path().join("custody_separate");
+        fs::create_dir_all(&nested_custody).unwrap();
+        fs::create_dir_all(evidence_root.join("Windows/System32/config")).unwrap();
+        fs::write(evidence_root.join("Windows/System32/config/SYSTEM"), b"regf-sys").unwrap();
+
+        // 1. Write-separation rejects nested custody_dir and identical paths
+        let err = validate_write_separation(&evidence_root, &nested_custody).unwrap_err();
+        assert!(err.contains("Write separation violation"));
+        assert!(validate_write_separation(&evidence_root, &evidence_root).is_err());
+
+        // Separate sibling custody_dir succeeds even before creation
+        let non_existent_custody = tmp.path().join("future_custody");
+        validate_write_separation(&evidence_root, &non_existent_custody).unwrap();
+
+        // CLI invocation with overlapping --evidence-root and --custody-dir fails cleanly
+        let bad_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--profile",
+            "usb-forensics",
+            "--evidence-root",
+            evidence_root.to_str().unwrap(),
+            "--custody-dir",
+            nested_custody.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .unwrap();
+        assert!(run_cli(&bad_cli).is_err());
+
+        // 2. Execute Runbook #7 (usb_offline_triage) via CLI
+        let rb7_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--profile",
+            "usb-forensics",
+            "--evidence-root",
+            evidence_root.to_str().unwrap(),
+            "--custody-dir",
+            valid_custody.to_str().unwrap(),
+            "runbook",
+            "run",
+            "usb_offline_triage",
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&rb7_cli).unwrap();
+        assert!(valid_custody.join("CustodyManifest.json").is_file());
+
+        // 3. Chain a pre-boot baseline manifest to the post-boot triage manifest and verify
+        let preboot_path = valid_custody.join("preboot.json");
+        let preboot_cli = Cli::try_parse_from([
+            "guap",
+            "custody",
+            "chain",
+            "--operator-id",
+            "ANALYST-1",
+            "--case-id",
+            "CASE-42",
+            "--out",
+            preboot_path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&preboot_cli).unwrap();
+
+        let chained_path = valid_custody.join("chained_custody.json");
+        let chain_cli = Cli::try_parse_from([
+            "guap",
+            "--profile",
+            "usb-forensics",
+            "--evidence-root",
+            evidence_root.to_str().unwrap(),
+            "--custody-dir",
+            valid_custody.to_str().unwrap(),
+            "custody",
+            "chain",
+            "--parent",
+            preboot_path.to_str().unwrap(),
+            "--manifest",
+            valid_custody.join("CustodyManifest.json").to_str().unwrap(),
+            "--out",
+            chained_path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&chain_cli).unwrap();
+
+        let verify_chain_cli = Cli::try_parse_from([
+            "guap",
+            "custody",
+            "verify",
+            "--manifest",
+            chained_path.to_str().unwrap(),
+            "--parent",
+            preboot_path.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&verify_chain_cli).unwrap();
+
+        // Tampering parent_manifest_sha256 must fail custody verify
+        let mut tampered: CustodyManifest = serde_json::from_str(&fs::read_to_string(&chained_path).unwrap()).unwrap();
+        tampered.parent_manifest_sha256 = Some("0".repeat(64));
+        write_custody_manifest_json(&tampered, &chained_path).unwrap();
+        assert!(run_cli(&verify_chain_cli).is_err());
+
+        // 4. Bundle create --profile usb-forensics & bundle verify
+        let usb_bundle_dir = tmp.path().join("usb_bundle");
+        let bundle_create_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            valid_custody.join("state").to_str().unwrap(),
+            "bundle",
+            "create",
+            "--profile",
+            "usb-forensics",
+            "--out",
+            usb_bundle_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&bundle_create_cli).unwrap();
+        assert!(usb_bundle_dir.join("profiles/live-host.toml").is_file());
+        assert!(usb_bundle_dir.join("profiles/usb-forensics.toml").is_file());
+
+        let bundle_verify_cli = Cli::try_parse_from([
+            "guap",
+            "bundle",
+            "verify",
+            "--dir",
+            usb_bundle_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&bundle_verify_cli).unwrap();
     }
 }

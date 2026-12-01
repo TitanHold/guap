@@ -1,0 +1,62 @@
+# ==============================================================================
+# GUAP Live-Boot-USB Non-Destructive DFIR Profile
+# Path: packaging/profiles/usb-forensics.toml
+# Target Engine: adpaolucci/guap
+# ==============================================================================
+
+[profile]
+name = "usb-forensics"
+version = "1.4.0"
+target_mode = "offline-artifact"
+description = "Strict non-destructive offline DFIR analysis profile for Live USB environments."
+allow_dual_tools = true
+skip_live_only_tools = true
+
+[policy]
+default_mode = "ReadOnlyOnly"
+forensic_lock = true
+forbid_escalation = true
+allow_approval_cards = false
+approval_db = ""
+require_dry_run_before_stage = false
+
+[storage]
+evidence_root = "/mnt/evidence"
+custody_dir = "/custody"
+require_readonly_mount = true
+required_mount_flags = ["ro", "noexec", "nosuid", "nodev"]
+enforce_write_separation = true
+block_device_write_protect = true
+
+[edge_cases]
+encrypted_volume_action = "halt_and_flag"
+hibernation_action = "warn_and_restrict"
+live_only_action = "skip_with_reason"
+
+[runbooks]
+enabled = [
+  "usb_offline_triage",
+  "storage_and_backup_audit",
+  "crash_and_event_postmortem"
+]
+default_runbook = "usb_offline_triage"
+
+[llm]
+enabled = false
+endpoint = "http://127.0.0.1:9931/v1/chat/completions"
+enforce_loopback = true
+allowed_hosts = ["127.0.0.1", "localhost", "::1"]
+max_router_tokens = 512
+
+[custody]
+hash_algorithms = ["sha256", "sha512"]
+emit_manifest_on_runbook = true
+output_dir = "/custody"
+verify_parent_manifest = true
+record_mount_table = true
+record_block_device_serials = true
+
+[ui]
+win32_zero_gpu = true
+iced_renderer = "tiny-skia"
+show_ro_mount_badge = true

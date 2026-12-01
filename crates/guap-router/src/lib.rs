@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use chrono::Utc;
-use guap_catalog::{CatalogError, SuiteCatalog, ToolExecMode};
+use guap_catalog::{CatalogError, GuapToolTargetMetadata, SuiteCatalog, TargetContext, TargetProfile, ToolExecMode};
 use guap_export::{
     CustodyLeaf, ExportFormat, build_custody_manifest, sha256_hex, sha512_hex, write_custody_manifest_json,
 };
@@ -71,6 +71,9 @@ pub enum RouterError {
 
     #[error("safety refusal: approved job profile '{0}' cannot be overwritten via stage")]
     JobProfileProtected(String),
+
+    #[error("safety refusal: {0}")]
+    PolicyDenied(String),
 
     #[error("custody audit chain integrity error: {0}")]
     CustodyChainTampered(String),
@@ -136,6 +139,8 @@ pub struct RouterConfig {
     pub state_dir: PathBuf,
     pub in_memory_db: bool,
     pub llm_endpoint: String,
+    pub target_profile: TargetProfile,
+    pub protected_roots: Vec<PathBuf>,
 }
 
 impl Default for RouterConfig {
@@ -145,6 +150,8 @@ impl Default for RouterConfig {
             in_memory_db: false,
             llm_endpoint: env::var("GUAP_LLM_ENDPOINT")
                 .unwrap_or_else(|_| "http://127.0.0.1:9931/v1/chat/completions".to_string()),
+            target_profile: TargetProfile::LiveHost,
+            protected_roots: Vec::new(),
         }
     }
 }
@@ -155,8 +162,43 @@ impl RouterConfig {
             state_dir: temp_dir,
             in_memory_db: true,
             llm_endpoint: "http://127.0.0.1:9931/v1/chat/completions".to_string(),
+            target_profile: TargetProfile::LiveHost,
+            protected_roots: Vec::new(),
         }
     }
+}
+
+/// Profile availability label for a tool evaluated against a [`TargetProfile`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileToolAvailability {
+    pub name: String,
+    pub available_in_profile: bool,
+    pub unavailable_reason_offline: Option<String>,
+}
+
+/// Evaluates a slice of `(tool_name, GuapToolTargetMetadata)` pairs against a [`TargetProfile`].
+pub fn label_tools_for_profile(
+    tools: &[(&str, &GuapToolTargetMetadata)],
+    profile: TargetProfile,
+) -> Vec<ProfileToolAvailability> {
+    tools
+        .iter()
+        .map(|(name, meta)| {
+            let available = meta.is_available_in(profile);
+            let reason = if !available && profile == TargetProfile::UsbForensics {
+                meta.unavailable_reason_offline
+                    .clone()
+                    .or_else(|| Some("Tool requires live host context and active OS APIs.".to_string()))
+            } else {
+                None
+            };
+            ProfileToolAvailability {
+                name: (*name).to_string(),
+                available_in_profile: available,
+                unavailable_reason_offline: reason,
+            }
+        })
+        .collect()
 }
 
 pub fn default_state_dir() -> PathBuf {
@@ -219,6 +261,10 @@ impl RouterEngine {
         &self.config
     }
 
+    pub fn target_profile(&self) -> TargetProfile {
+        self.config.target_profile
+    }
+
     pub fn catalog(&self) -> &Arc<SuiteCatalog> {
         &self.catalog
     }
@@ -243,12 +289,37 @@ impl RouterEngine {
         let runbook_ids: Vec<&str> = CORE_RUNBOOKS.iter().map(|r| r.id).collect();
         Ok(json!({
             "host": host,
+            "target_profile": self.config.target_profile,
             "llm_endpoint": self.config.llm_endpoint,
             "state_dir": self.config.state_dir.display().to_string(),
             "pending_approval_cards": pending_cards,
             "job_profiles_count": jobs.len(),
             "available_runbooks": runbook_ids,
         }))
+    }
+
+    /// Execute Runbook #7 (`usb_offline_triage`) and record a chained entry in `custody_log`.
+    pub fn execute_usb_offline_triage(
+        &self,
+        context: TargetContext,
+        export_dir: Option<&Path>,
+        format: ExportFormat,
+        actor: &str,
+    ) -> Result<RunbookReport, RouterError> {
+        let report = self.runbooks.execute_usb_offline_triage(context, export_dir, format)?;
+        let manifest_path = report
+            .exported_manifest_path
+            .clone()
+            .unwrap_or_else(|| format!("memory://runbooks/{}", report.runbook_id));
+        self.record_custody_entry(
+            actor,
+            "runbook",
+            &report.runbook_id,
+            &report.custody.merkle_root_sha256,
+            &report.custody.merkle_root_sha512,
+            &manifest_path,
+        )?;
+        Ok(report)
     }
 
     /// Execute a deterministic runbook with explicit export directory, format, and actor attribution,
@@ -305,16 +376,59 @@ impl RouterEngine {
         read_only_only: bool,
         limit: usize,
     ) -> Value {
+        self.find_tools_for_profile(
+            query,
+            domain,
+            suite,
+            read_only_only,
+            self.config.target_profile,
+            false,
+            limit,
+        )
+    }
+
+    /// Profile-aware tool search used by `guap_find_tools`, labeling unavailable live-only tools
+    /// under [`TargetProfile::UsbForensics`] and optionally filtering them when `available_only` is true.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_tools_for_profile(
+        &self,
+        query: &str,
+        domain: Option<&str>,
+        suite: Option<&str>,
+        read_only_only: bool,
+        profile: TargetProfile,
+        available_only: bool,
+        limit: usize,
+    ) -> Value {
         let cap = limit.clamp(1, 5);
-        let matches = self.catalog.search_tools(query, domain, suite, read_only_only, cap);
+        let matches = self.catalog.search_tools_for_profile(
+            query,
+            domain,
+            suite,
+            read_only_only,
+            available_only.then_some(profile),
+            cap,
+        );
         let items: Vec<Value> = matches
             .into_iter()
             .map(|t| {
+                let available = t.target_metadata.is_available_in(profile);
+                let reason = if !available && profile == TargetProfile::UsbForensics {
+                    t.target_metadata
+                        .unavailable_reason_offline
+                        .clone()
+                        .or_else(|| Some("Tool requires live host context and active OS APIs.".to_string()))
+                } else {
+                    None
+                };
                 json!({
                     "qualified_id": t.qualified_id,
                     "suite_id": t.suite_id,
                     "domain": t.domain,
                     "read_only": t.read_only,
+                    "target_mode": t.target_metadata.target_mode,
+                    "available_in_profile": available,
+                    "unavailable_reason_offline": reason,
                     "description": t.description,
                     "input_schema": t.input_schema,
                 })
@@ -322,6 +436,7 @@ impl RouterEngine {
             .collect();
         json!({
             "query": query,
+            "target_profile": profile,
             "returned": items.len(),
             "tools": items,
         })
@@ -335,6 +450,18 @@ impl RouterEngine {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<Value, RouterError> {
+        let resolved = self.catalog.resolve_tool(tool_ref)?;
+        if !resolved.target_metadata.is_available_in(self.config.target_profile) {
+            let reason = resolved
+                .target_metadata
+                .unavailable_reason_offline
+                .clone()
+                .unwrap_or_else(|| "Tool requires live host context and active OS APIs.".to_string());
+            return Err(RouterError::PolicyDenied(format!(
+                "tool '{}' is unavailable in {:?} profile: {reason}",
+                resolved.qualified_id, self.config.target_profile
+            )));
+        }
         let row_cap = max_rows.clamp(1, 100);
         let byte_cap = max_bytes.clamp(512, 32_768);
         let outcome = self.catalog.call_tool(tool_ref, arguments, ToolExecMode::ReadOnly)?;
@@ -357,6 +484,11 @@ impl RouterEngine {
         rationale: &str,
         rollback_hint: &str,
     ) -> Result<ApprovalCard, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Execution of 'guap_stage_fix' is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let preview = self
             .catalog
             .call_tool(tool_ref, arguments, ToolExecMode::DryRunPreview)?;
@@ -427,6 +559,11 @@ impl RouterEngine {
     /// Human-only action: explicitly approve and execute a `pending` Approval Card,
     /// writing a cryptographic Merkle `CustodyManifest` receipt to disk.
     pub fn approve_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Approving remediation cards is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         // Atomically transition pending -> executing inside BEGIN IMMEDIATE so concurrent
         // threads or processes cannot double-execute the mutating downstream action.
         let mut card = {
@@ -701,6 +838,11 @@ impl RouterEngine {
         schedule_hint: &str,
         steps: Vec<JobProfileStep>,
     ) -> Result<JobProfile, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Execution of 'guap_manage_schedule' is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let profile_id = validate_profile_id(profile_id)?;
         let clean_name = name.trim();
         if clean_name.is_empty() {
@@ -1021,10 +1163,15 @@ impl RouterEngine {
     }
 
     /// Build the 6-Meta-Tool MCP server registry (`PolicyMode::ReadOnlyOnly` safe by design:
-    /// staging fixes creates pending Approval Cards without mutating the OS).
+    /// staging fixes creates pending Approval Cards without mutating the OS; under
+    /// [`TargetProfile::UsbForensics`], forensic lock and protected evidence roots are enabled).
     pub fn build_mcp_registry(router: Arc<Self>) -> McpServerRegistry {
-        let mut reg =
-            McpServerRegistry::new(PolicyMode::ReadOnlyOnly).with_server_info("guap", env!("CARGO_PKG_VERSION"));
+        let mut reg = if router.target_profile() == TargetProfile::UsbForensics {
+            McpServerRegistry::new_forensic_locked(router.config.protected_roots.clone())
+                .with_server_info("guap", env!("CARGO_PKG_VERSION"))
+        } else {
+            McpServerRegistry::new(PolicyMode::ReadOnlyOnly).with_server_info("guap", env!("CARGO_PKG_VERSION"))
+        };
         for tool in Self::meta_tools(router) {
             reg.register_action(tool);
         }
@@ -1577,8 +1724,17 @@ impl ActionCommand for FindToolsMetaTool {
         let domain = args.get("domain").and_then(Value::as_str);
         let suite = args.get("suite").and_then(Value::as_str);
         let ro_only = args.get("read_only_only").and_then(Value::as_bool).unwrap_or(false);
+        let available_only = args.get("available_only").and_then(Value::as_bool).unwrap_or(false);
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
-        Ok(self.router.find_tools(query, domain, suite, ro_only, limit))
+        Ok(self.router.find_tools_for_profile(
+            query,
+            domain,
+            suite,
+            ro_only,
+            self.router.target_profile(),
+            available_only,
+            limit,
+        ))
     }
 }
 
@@ -1636,6 +1792,7 @@ impl ActionCommand for CallReadonlyMetaTool {
             .call_readonly(tool, sub_args, max_rows, 12_000)
             .map_err(|e| match e {
                 RouterError::Catalog(CatalogError::MutatingBlocked(msg)) => McpToolError::PolicyDenied(msg),
+                RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
                 RouterError::Catalog(CatalogError::ToolNotFound(msg)) => McpToolError::NotFound(msg),
                 other => McpToolError::ExecutionFailed(other.to_string()),
             })
@@ -1674,6 +1831,11 @@ impl ActionCommand for StageFixMetaTool {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        if self.router.target_profile() == TargetProfile::UsbForensics {
+            return Err(McpToolError::PolicyDenied(
+                "SAFETY REFUSAL: Execution of 'guap_stage_fix' is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let tool = args
             .get("tool")
             .and_then(Value::as_str)
@@ -1756,6 +1918,11 @@ impl ActionCommand for ManageScheduleMetaTool {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        if self.router.target_profile() == TargetProfile::UsbForensics {
+            return Err(McpToolError::PolicyDenied(
+                "SAFETY REFUSAL: Execution of 'guap_manage_schedule' is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
             "list" => {
@@ -2569,6 +2736,7 @@ mod tests {
             state_dir: tmp.path().to_path_buf(),
             in_memory_db: false,
             llm_endpoint: "http://127.0.0.1:9931/v1/chat/completions".to_string(),
+            ..RouterConfig::default()
         };
         let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
         let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
@@ -2600,6 +2768,7 @@ mod tests {
             state_dir: tmp.path().to_path_buf(),
             in_memory_db: false,
             llm_endpoint: "http://127.0.0.1:9931/v1/chat/completions".to_string(),
+            ..RouterConfig::default()
         };
         let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
         let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
@@ -2803,5 +2972,127 @@ mod tests {
         .unwrap_err();
         assert!(is_sqlite_busy(&busy_err));
         assert_eq!(exhausted_calls, 3);
+    }
+
+    #[test]
+    fn usb_forensics_profile_labels_find_tools_and_enforces_32003_refusals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_dir = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_dir).unwrap();
+
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let mut cfg = RouterConfig::ephemeral(tmp.path().to_path_buf());
+        cfg.target_profile = TargetProfile::UsbForensics;
+        cfg.protected_roots = vec![evidence_dir];
+        let router = Arc::new(RouterEngine::new(cfg, cat, rb).unwrap());
+
+        let mcp = RouterEngine::build_mcp_registry(Arc::clone(&router));
+        assert!(mcp.is_forensic_locked());
+        assert_eq!(
+            mcp.handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 200,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_stage_fix",
+                    "arguments": {
+                        "tool": "sys2rust/service_set_start_mode",
+                        "rationale": "blocked offline"
+                    }
+                }
+            }))
+            .unwrap()["error"]["code"],
+            json!(-32003)
+        );
+        assert_eq!(
+            mcp.handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_manage_schedule",
+                    "arguments": { "action": "list" }
+                }
+            }))
+            .unwrap()["error"]["code"],
+            json!(-32003)
+        );
+        assert_eq!(
+            mcp.handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_manage_schedule",
+                    "arguments": { "action": "stage", "profile_id": "offline_job" }
+                }
+            }))
+            .unwrap()["error"]["code"],
+            json!(-32003)
+        );
+
+        // guap_find_tools labels live-only tools with unavailable_reason_offline under UsbForensics
+        let battery_resp = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_find_tools",
+                    "arguments": { "query": "battery", "suite": "sys2rust", "limit": 5 }
+                }
+            }))
+            .unwrap();
+        let battery_text = battery_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let battery_val: Value = serde_json::from_str(battery_text).unwrap();
+        assert_eq!(battery_val["target_profile"], json!("usb-forensics"));
+        let first = &battery_val["tools"][0];
+        assert_eq!(first["qualified_id"], json!("sys2rust/hw_battery"));
+        assert_eq!(first["available_in_profile"], json!(false));
+        assert!(
+            first["unavailable_reason_offline"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        // available_only=true filters out live-only tools
+        let avail_only = router.find_tools_for_profile(
+            "battery",
+            None,
+            Some("sys2rust"),
+            false,
+            TargetProfile::UsbForensics,
+            true,
+            5,
+        );
+        assert_eq!(avail_only["returned"], json!(0));
+
+        // Dual read-only tool succeeds, while LiveHost-only tool is refused with -32003
+        let smart_resp = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_call_readonly",
+                    "arguments": { "tool": "fs2rust/disk_smart_view" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(smart_resp["result"]["isError"], json!(false));
+
+        let live_only_call = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 205,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_call_readonly",
+                    "arguments": { "tool": "sys2rust/hw_battery" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(live_only_call["error"]["code"], json!(-32003));
     }
 }
