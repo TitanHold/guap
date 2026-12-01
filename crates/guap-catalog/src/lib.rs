@@ -182,6 +182,9 @@ pub enum CatalogError {
     #[error("safety refusal: tool '{0}' is mutating and cannot be invoked through read-only gateway")]
     MutatingBlocked(String),
 
+    #[error("safety refusal for '{0}': {1}")]
+    PolicyDenied(String, String),
+
     #[error("safety refusal: tool '{0}' is read-only and does not require staging a fix")]
     NotMutating(String),
 
@@ -636,6 +639,17 @@ impl SuiteCatalog {
             }
         };
 
+        if exec_mode == ToolExecMode::ReadOnly
+            && let Some(write_arg) = conditional_write_arg_present(tool, &arg_obj)
+        {
+            return Err(CatalogError::PolicyDenied(
+                tool.qualified_id.clone(),
+                format!(
+                    "SAFETY REFUSAL: conditional write argument '{write_arg}' writes to disk and is blocked under ReadOnlyOnly policy"
+                ),
+            ));
+        }
+
         // Strip any caller-supplied confirmation flags on read-only or preview calls
         // before schema validation so dry-run previews never trip additionalProperties: false.
         if matches!(exec_mode, ToolExecMode::ReadOnly | ToolExecMode::DryRunPreview) {
@@ -743,13 +757,9 @@ impl SuiteCatalog {
                     &Value::Object(arg_obj),
                     self.config.call_timeout,
                 )
-                .map_err(|err| match err {
-                    StdioCallError::Timeout(ms) => CatalogError::Timeout(tool.qualified_id.clone(), ms),
-                    StdioCallError::Other(m) => CatalogError::Execution(tool.qualified_id.clone(), m),
-                })?
+                .map_err(|err| map_stdio_call_error(&tool.qualified_id, err))?
             }
-            Err(StdioCallError::Timeout(ms)) => return Err(CatalogError::Timeout(tool.qualified_id.clone(), ms)),
-            Err(StdioCallError::Other(msg)) => return Err(CatalogError::Execution(tool.qualified_id.clone(), msg)),
+            Err(err) => return Err(map_stdio_call_error(&tool.qualified_id, err)),
         };
 
         Ok(ToolCallOutcome {
@@ -870,13 +880,9 @@ impl SuiteCatalog {
                     params,
                     self.config.call_timeout,
                 )
-                .map_err(|err| match err {
-                    StdioCallError::Timeout(ms) => CatalogError::Timeout(qualified_id.clone(), ms),
-                    StdioCallError::Other(m) => CatalogError::Execution(qualified_id.clone(), m),
-                })?
+                .map_err(|err| map_stdio_call_error(&qualified_id, err))?
             }
-            Err(StdioCallError::Timeout(ms)) => return Err(CatalogError::Timeout(qualified_id, ms)),
-            Err(StdioCallError::Other(msg)) => return Err(CatalogError::Execution(qualified_id, msg)),
+            Err(err) => return Err(map_stdio_call_error(&qualified_id, err)),
         };
 
         Ok(ToolCallOutcome {
@@ -1920,7 +1926,38 @@ fn extract_keywords(tool_name: &str, description: &str, domain: &str) -> Vec<Str
 
 enum StdioCallError {
     Timeout(u64),
+    JsonRpc { code: i64, message: String },
     Other(String),
+}
+
+fn conditional_write_arg_present(tool: &IndexedTool, arg_obj: &Map<String, Value>) -> Option<&'static str> {
+    let keys: &[&'static str] = match (tool.suite_id.as_str(), tool.tool_name.as_str()) {
+        ("chrome2rust", "chrome2rust_custody") => &["output_manifest"],
+        ("chrome2rust", "chrome2rust_carve_images") | ("chrome2rust", "chrome2rust_carve_video") => &["extract_dir"],
+        ("mail2rust", "mail2rust_audit") | ("mail2mail", "mail2mail_audit") => &["output_csv"],
+        ("android2rust", "android2rust_mobile_file_search") => &["copy_out_dir", "export_path"],
+        _ => return None,
+    };
+    keys.iter().copied().find(|&key| {
+        arg_obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    })
+}
+
+fn map_stdio_call_error(qualified_id: &str, err: StdioCallError) -> CatalogError {
+    match err {
+        StdioCallError::Timeout(ms) => CatalogError::Timeout(qualified_id.to_string(), ms),
+        StdioCallError::JsonRpc { code, message } => match code {
+            -32003 => CatalogError::PolicyDenied(qualified_id.to_string(), message),
+            -32602 => CatalogError::InvalidArguments(qualified_id.to_string(), message),
+            -32601 => CatalogError::ToolNotFound(format!("{qualified_id}: {message}")),
+            _ => CatalogError::Execution(qualified_id.to_string(), message),
+        },
+        StdioCallError::Other(msg) => CatalogError::Execution(qualified_id.to_string(), msg),
+    }
 }
 
 fn invoke_mcp_stdio_call(
@@ -2039,8 +2076,12 @@ fn invoke_mcp_stdio_method(
                 let msg = err_obj
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("unknown JSON-RPC error");
-                return Err(StdioCallError::Other(msg.to_string()));
+                    .unwrap_or("unknown JSON-RPC error")
+                    .to_string();
+                if let Some(code) = err_obj.get("code").and_then(Value::as_i64) {
+                    return Err(StdioCallError::JsonRpc { code, message: msg });
+                }
+                return Err(StdioCallError::Other(msg));
             }
             let result = resp.get("result").cloned().unwrap_or(Value::Null);
             if result.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -2837,6 +2878,9 @@ for line in sys.stdin:
                 let res = invoke_mcp_stdio_call(&launch, &[], "demo", &json!({}), Duration::from_secs(5))
                     .unwrap_or_else(|e| match e {
                         StdioCallError::Timeout(ms) => panic!("deadlocked on stderr after {ms}ms"),
+                        StdioCallError::JsonRpc { code, message } => {
+                            panic!("unexpected JSON-RPC error {code}: {message}")
+                        }
                         StdioCallError::Other(m) => panic!("unexpected error: {m}"),
                     });
                 assert_eq!(res["ok"], json!(true));
@@ -3324,5 +3368,266 @@ for line in sys.stdin:
         assert!(find("sys2rust").supports_offline_flag);
         assert!(find("net2rust").supports_offline_flag);
         assert!(find("fs2rust").supports_offline_flag);
+    }
+
+    #[test]
+    fn invoke_mcp_stdio_method_preserves_jsonrpc_error_codes_in_call_and_rollback() {
+        let py = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
+            .or_else(|| find_on_path("python3"))
+            .or_else(|| find_on_path("python"))
+            .expect("python interpreter required for stdio mock test");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("mock_error_codes_mcp.py");
+        fs::write(
+            &script,
+            r#"import json, sys
+if "--dry-run-only" in sys.argv[1:]:
+    sys.stderr.write("error: unexpected argument '--dry-run-only' found\n")
+    sys.exit(2)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("id") != 2:
+        continue
+    method = req.get("method")
+    params = req.get("params", {})
+    if method == "tools/call":
+        key = params.get("name", "")
+    elif method == "guap/rollback":
+        key = params.get("snapshot", {}).get("target", "")
+    else:
+        key = ""
+    code_map = {
+        "err_32003": (-32003, "SAFETY REFUSAL: denied by policy"),
+        "err_32602": (-32602, "invalid filter expression"),
+        "err_32601": (-32601, "unknown tool or action"),
+        "err_32603": (-32603, "internal backend failure"),
+    }
+    if key in code_map:
+        code, message = code_map[key]
+        resp = {"jsonrpc": "2.0", "id": 2, "error": {"code": code, "message": message}}
+    else:
+        resp = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"ok": True})}],
+                "structuredContent": {"ok": True},
+                "isError": False,
+            },
+        }
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let suites = vec![DiscoveredSuite {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Mock error-code stdio suite".to_string(),
+            availability: SuiteAvailability::Ready,
+            launch: Some(McpLaunchSpec {
+                program: py,
+                prefix_args: vec![script.display().to_string()],
+            }),
+            supports_allow_mutating_flag: true,
+            supports_offline_flag: false,
+            readonly_count: 4,
+            mutating_count: 1,
+        }];
+        let make_tool = |name: &str, read_only: bool| IndexedTool {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            tool_name: name.to_string(),
+            qualified_id: format!("sys2rust/{name}"),
+            description: "Mock error-code tool".to_string(),
+            read_only,
+            destructive: !read_only,
+            supports_dry_run_arg: !read_only,
+            input_schema: json!({ "type": "object", "properties": {} }),
+            keywords: Vec::new(),
+            target_metadata: GuapToolTargetMetadata::default(),
+        };
+        let tools = vec![
+            make_tool("err_32003", true),
+            make_tool("err_32602", true),
+            make_tool("err_32601", true),
+            make_tool("err_32603", true),
+            make_tool("ok_mut", false),
+        ];
+        let cat = SuiteCatalog::finalize_indexes(suites, tools, CatalogConfig::default());
+
+        assert!(matches!(
+            cat.call_tool("sys2rust/err_32003", &json!({}), ToolExecMode::ReadOnly)
+                .unwrap_err(),
+            CatalogError::PolicyDenied(ref q, ref m) if q == "sys2rust/err_32003" && m.contains("SAFETY REFUSAL")
+        ));
+        assert!(matches!(
+            cat.call_tool("sys2rust/err_32602", &json!({}), ToolExecMode::ReadOnly)
+                .unwrap_err(),
+            CatalogError::InvalidArguments(ref q, ref m) if q == "sys2rust/err_32602" && m.contains("invalid filter")
+        ));
+        assert!(matches!(
+            cat.call_tool("sys2rust/err_32601", &json!({}), ToolExecMode::ReadOnly)
+                .unwrap_err(),
+            CatalogError::ToolNotFound(ref m) if m.contains("sys2rust/err_32601")
+        ));
+        assert!(matches!(
+            cat.call_tool("sys2rust/err_32603", &json!({}), ToolExecMode::ReadOnly)
+                .unwrap_err(),
+            CatalogError::Execution(ref q, ref m) if q == "sys2rust/err_32603" && m.contains("internal backend")
+        ));
+
+        // --dry-run-only CLI rejection fallback still triggers via StdioCallError::Other
+        let dry_ok = cat
+            .call_tool("sys2rust/ok_mut", &json!({}), ToolExecMode::DryRunPreview)
+            .expect("--dry-run-only fallback must still succeed");
+        assert_eq!(dry_ok.payload["ok"], json!(true));
+
+        let snap_for =
+            |target: &str| guap_mcp::RollbackSnapshot::new("mock_action", target, json!({}), "restore", true);
+        assert!(matches!(
+            cat.rollback_tool("sys2rust", &snap_for("err_32003"), ToolExecMode::ApprovedMutating)
+                .unwrap_err(),
+            CatalogError::PolicyDenied(ref q, ref m) if q == "sys2rust/mock_action" && m.contains("SAFETY REFUSAL")
+        ));
+        assert!(matches!(
+            cat.rollback_tool("sys2rust", &snap_for("err_32602"), ToolExecMode::ApprovedMutating)
+                .unwrap_err(),
+            CatalogError::InvalidArguments(ref q, ref m) if q == "sys2rust/mock_action" && m.contains("invalid filter")
+        ));
+        assert!(matches!(
+            cat.rollback_tool("sys2rust", &snap_for("err_32601"), ToolExecMode::ApprovedMutating)
+                .unwrap_err(),
+            CatalogError::ToolNotFound(ref m) if m.contains("sys2rust/mock_action")
+        ));
+        assert!(matches!(
+            cat.rollback_tool("sys2rust", &snap_for("err_32603"), ToolExecMode::ApprovedMutating)
+                .unwrap_err(),
+            CatalogError::Execution(ref q, ref m) if q == "sys2rust/mock_action" && m.contains("internal backend")
+        ));
+    }
+
+    #[test]
+    fn conditional_write_args_return_policy_denied_before_schema_validation() {
+        let sentinel_launch = || {
+            Some(McpLaunchSpec {
+                program: PathBuf::from("/nonexistent/guap-sentinel-should-never-spawn"),
+                prefix_args: Vec::new(),
+            })
+        };
+        let make_suite = |id: &str| DiscoveredSuite {
+            suite_id: id.to_string(),
+            portal: id.to_string(),
+            domain: "test".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Sentinel Ready suite".to_string(),
+            availability: SuiteAvailability::Ready,
+            launch: sentinel_launch(),
+            supports_allow_mutating_flag: true,
+            supports_offline_flag: false,
+            readonly_count: 1,
+            mutating_count: 0,
+        };
+        let suites = vec![
+            make_suite("chrome2rust"),
+            make_suite("mail2rust"),
+            make_suite("mail2mail"),
+            make_suite("android2rust"),
+        ];
+
+        let make_cond_tool = |suite: &str, name: &str, write_keys: &[&str]| {
+            let mut props = Map::new();
+            props.insert("path".to_string(), json!({ "type": "string" }));
+            for &wk in write_keys {
+                props.insert(wk.to_string(), json!({ "type": "string" }));
+            }
+            IndexedTool {
+                suite_id: suite.to_string(),
+                portal: suite.to_string(),
+                domain: "test".to_string(),
+                tool_name: name.to_string(),
+                qualified_id: format!("{suite}/{name}"),
+                description: "Conditionally mutating RO tool".to_string(),
+                read_only: true,
+                destructive: false,
+                supports_dry_run_arg: false,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": Value::Object(props),
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+                keywords: Vec::new(),
+                target_metadata: GuapToolTargetMetadata::default(),
+            }
+        };
+
+        let tools = vec![
+            make_cond_tool("chrome2rust", "chrome2rust_custody", &["output_manifest"]),
+            make_cond_tool("chrome2rust", "chrome2rust_carve_images", &["extract_dir"]),
+            make_cond_tool("chrome2rust", "chrome2rust_carve_video", &["extract_dir"]),
+            make_cond_tool("mail2rust", "mail2rust_audit", &["output_csv"]),
+            make_cond_tool("mail2mail", "mail2mail_audit", &["output_csv"]),
+            make_cond_tool(
+                "android2rust",
+                "android2rust_mobile_file_search",
+                &["copy_out_dir", "export_path"],
+            ),
+        ];
+        let cat = SuiteCatalog::finalize_indexes(suites, tools, CatalogConfig::default());
+
+        let cases = [
+            ("chrome2rust/chrome2rust_custody", "output_manifest"),
+            ("chrome2rust/chrome2rust_carve_images", "extract_dir"),
+            ("chrome2rust/chrome2rust_carve_video", "extract_dir"),
+            ("mail2rust/mail2rust_audit", "output_csv"),
+            ("mail2mail/mail2mail_audit", "output_csv"),
+            ("android2rust/android2rust_mobile_file_search", "copy_out_dir"),
+            ("android2rust/android2rust_mobile_file_search", "export_path"),
+        ];
+
+        for (qual_id, write_key) in cases {
+            // 1. Non-empty trimmed write arg + schema-invalid args (`path: 123`) -> PolicyDenied BEFORE schema check
+            let mut bad_with_write = Map::new();
+            bad_with_write.insert("path".to_string(), json!(123));
+            bad_with_write.insert(write_key.to_string(), json!("  out/file.dat  "));
+            let err_write = cat
+                .call_tool(qual_id, &Value::Object(bad_with_write), ToolExecMode::ReadOnly)
+                .expect_err("non-empty write arg must return PolicyDenied before schema validation");
+            assert!(
+                matches!(err_write, CatalogError::PolicyDenied(ref q, ref m) if q == qual_id && m.contains(write_key)),
+                "{qual_id} ({write_key}): expected PolicyDenied, got {err_write:?}"
+            );
+
+            // 2. Absent, null, "", whitespace-only, and non-string write args + invalid schema -> InvalidArguments
+            for (label, val) in [
+                ("absent", None),
+                ("null", Some(Value::Null)),
+                ("empty", Some(json!(""))),
+                ("whitespace", Some(json!("   \t "))),
+                ("non_string", Some(json!(123))),
+            ] {
+                let mut bad_no_write = Map::new();
+                bad_no_write.insert("path".to_string(), json!(123));
+                if let Some(v) = val {
+                    bad_no_write.insert(write_key.to_string(), v);
+                }
+                let err_schema = cat
+                    .call_tool(qual_id, &Value::Object(bad_no_write), ToolExecMode::ReadOnly)
+                    .expect_err("invalid schema without write arg must return InvalidArguments");
+                assert!(
+                    matches!(err_schema, CatalogError::InvalidArguments(ref q, _) if q == qual_id),
+                    "{qual_id} ({write_key}={label}): expected InvalidArguments, got {err_schema:?}"
+                );
+            }
+        }
     }
 }

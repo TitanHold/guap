@@ -2127,6 +2127,9 @@ impl ActionCommand for CallReadonlyMetaTool {
             .call_readonly(tool, sub_args, max_rows, 12_000)
             .map_err(|e| match e {
                 RouterError::Catalog(CatalogError::MutatingBlocked(msg)) => McpToolError::PolicyDenied(msg),
+                RouterError::Catalog(err @ CatalogError::PolicyDenied(..)) => {
+                    McpToolError::PolicyDenied(err.to_string())
+                }
                 RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
                 RouterError::Catalog(CatalogError::ToolNotFound(msg)) => McpToolError::NotFound(msg),
                 RouterError::Catalog(err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..))) => {
@@ -2194,6 +2197,8 @@ impl ActionCommand for StageFixMetaTool {
                 .catalog
                 .call_tool(tool, &sub_args, ToolExecMode::DryRunPreview)
                 .map_err(|e| match e {
+                    CatalogError::MutatingBlocked(msg) => McpToolError::PolicyDenied(msg),
+                    err @ CatalogError::PolicyDenied(..) => McpToolError::PolicyDenied(err.to_string()),
                     CatalogError::NotMutating(msg) => McpToolError::InvalidParams(msg),
                     err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..)) => {
                         McpToolError::InvalidParams(err.to_string())
@@ -2215,6 +2220,10 @@ impl ActionCommand for StageFixMetaTool {
             .stage_fix(tool, &sub_args, rationale, rollback_hint)
             .map_err(|e| match e {
                 RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
+                RouterError::Catalog(CatalogError::MutatingBlocked(msg)) => McpToolError::PolicyDenied(msg),
+                RouterError::Catalog(err @ CatalogError::PolicyDenied(..)) => {
+                    McpToolError::PolicyDenied(err.to_string())
+                }
                 RouterError::Catalog(CatalogError::NotMutating(msg)) => McpToolError::InvalidParams(msg),
                 RouterError::Catalog(err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..))) => {
                     McpToolError::InvalidParams(err.to_string())
@@ -2493,6 +2502,13 @@ impl ActionCommand for RollbackCardGuiAction {
             .rollback_card(card_id, "gui-operator", dry_run)
             .map_err(|e| match e {
                 RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
+                RouterError::Catalog(err @ (CatalogError::MutatingBlocked(_) | CatalogError::PolicyDenied(..))) => {
+                    McpToolError::PolicyDenied(err.to_string())
+                }
+                RouterError::Catalog(CatalogError::ToolNotFound(msg)) => McpToolError::NotFound(msg),
+                RouterError::Catalog(err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..))) => {
+                    McpToolError::InvalidParams(err.to_string())
+                }
                 RouterError::CardNotFound(msg) => McpToolError::NotFound(msg),
                 RouterError::InvalidCardState(..) | RouterError::InvalidInput(..) => {
                     McpToolError::InvalidParams(e.to_string())
@@ -3805,5 +3821,274 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(gui_rpc_err["error"]["code"], json!(-32003));
+    }
+
+    #[test]
+    fn catalog_error_codes_roundtrip_through_meta_tools_and_rollback_gui_action() {
+        use guap_catalog::{CatalogMode, SuiteAvailability};
+        use guap_table::SuiteWorkbenchHost;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("portable_ws");
+        let suite_dir = ws.join("suites").join("mail2mail");
+        fs::create_dir_all(&suite_dir).unwrap();
+        fs::write(ws.join("guap-portable.marker"), b"guap-portable v0.1.0\n").unwrap();
+        fs::write(
+            suite_dir.join("mail2mcp.py"),
+            r#"import json, sys
+
+TOOLS = [
+    {
+        "name": "mail2mail_audit",
+        "description": "Mock audit",
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "output_csv": {"type": "string"},
+                "mode": {"type": "string"}
+            },
+            "required": ["path"]
+        }
+    },
+    {
+        "name": "mail2mail_convert",
+        "description": "Mock convert",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string"},
+                "target": {"type": "string"},
+                "dry_run": {"type": "boolean"},
+                "confirm_destructive": {"type": "boolean"}
+            }
+        }
+    }
+]
+
+if "--tools" in sys.argv[1:]:
+    sys.stdout.write(json.dumps(TOOLS) + "\n")
+    sys.exit(0)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rid = req.get("id")
+    if rid is None:
+        continue
+    method = req.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}, "experimental": {"guapRollback": True}},
+                "serverInfo": {"name": "mock-mail2mail", "version": "0.1.0"}
+            }
+        }
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
+    elif method == "tools/call":
+        params = req.get("params", {})
+        args = params.get("arguments", {})
+        mode = args.get("mode", "ok")
+        if mode == "err_32003":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32003, "message": "SAFETY REFUSAL: mock policy"}}
+        elif mode == "err_32602":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "invalid runtime query"}}
+        elif mode == "err_32601":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown downstream action"}}
+        else:
+            target = args.get("target", "ok")
+            dry_run = bool(args.get("dry_run", False))
+            payload = {
+                "dry_run": dry_run,
+                "applied": not dry_run,
+                "rollback_snapshot": {
+                    "snapshot_id": "rb-mock-1",
+                    "action": "mail2mail_convert",
+                    "target": target,
+                    "captured_at_utc": "2026-12-01T00:00:00Z",
+                    "before_state": {},
+                    "restore_hint": "restore mock",
+                    "restorable": True
+                }
+            }
+            resp = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload)}],
+                    "structuredContent": payload,
+                    "isError": False
+                }
+            }
+    elif method == "guap/rollback":
+        snap = req.get("params", {}).get("snapshot", {})
+        target = snap.get("target", "")
+        if target == "rb_32003":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32003, "message": "SAFETY REFUSAL: rollback blocked"}}
+        elif target == "rb_32602":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "invalid rollback payload"}}
+        elif target == "rb_32601":
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "rollback action not found"}}
+        else:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"rolled_back": True})}],
+                    "structuredContent": {"rolled_back": True},
+                    "isError": False
+                }
+            }
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig {
+            mode: CatalogMode::Live,
+            workspace_root: Some(ws),
+            call_timeout: Duration::from_secs(5),
+            prefer_suite_offline_flag: false,
+            prefer_release_binaries: false,
+        }));
+        assert_eq!(
+            cat.get_suite("mail2mail").expect("mail2mail suite").availability,
+            SuiteAvailability::Ready,
+            "portable mock mail2mail suite must be Ready (requires Python on PATH)"
+        );
+
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(
+            RouterEngine::new(
+                RouterConfig {
+                    state_dir: tmp.path().join("state"),
+                    in_memory_db: false,
+                    ..RouterConfig::default()
+                },
+                Arc::clone(&cat),
+                Arc::clone(&rb),
+            )
+            .unwrap(),
+        );
+        let mcp = RouterEngine::build_mcp_registry(Arc::clone(&router));
+
+        // 1. guap_call_readonly: conditional write precedence + downstream -32003/-32602/-32601
+        for (idx, (args, expected_code)) in [
+            (json!({ "path": 123, "output_csv": "out.csv" }), -32003),
+            (json!({ "path": 123, "output_csv": "" }), -32602),
+            (json!({ "path": "ok.mbox", "mode": "err_32003" }), -32003),
+            (json!({ "path": "ok.mbox", "mode": "err_32602" }), -32602),
+            (json!({ "path": "ok.mbox", "mode": "err_32601" }), -32601),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = mcp
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 500 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "guap_call_readonly",
+                        "arguments": { "tool": "mail2mail/mail2mail_audit", "arguments": args }
+                    }
+                }))
+                .unwrap();
+            assert_eq!(
+                resp["error"]["code"],
+                json!(expected_code),
+                "guap_call_readonly case {idx} returned {resp}"
+            );
+        }
+
+        // 2. guap_stage_fix (both dry_run=true and dry_run=false): downstream -32003/-32602/-32601
+        for dry_run in [true, false] {
+            for (idx, (mode, expected_code)) in [("err_32003", -32003), ("err_32602", -32602), ("err_32601", -32601)]
+                .into_iter()
+                .enumerate()
+            {
+                let resp = mcp
+                    .handle_jsonrpc_request(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 600 + idx + if dry_run { 0 } else { 10 },
+                        "method": "tools/call",
+                        "params": {
+                            "name": "guap_stage_fix",
+                            "arguments": {
+                                "tool": "mail2mail/mail2mail_convert",
+                                "arguments": { "mode": mode },
+                                "rationale": "roundtrip error code check",
+                                "dry_run": dry_run
+                            }
+                        }
+                    }))
+                    .unwrap();
+                assert_eq!(
+                    resp["error"]["code"],
+                    json!(expected_code),
+                    "guap_stage_fix (dry_run={dry_run}, mode={mode}) returned {resp}"
+                );
+            }
+        }
+
+        // 3. RollbackCardGuiAction & GuapFlagshipHost::undo_executed_card preserve -32003/-32602/-32601
+        let mut gui_reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        gui_reg.register_action(Arc::new(RollbackCardGuiAction {
+            router: Arc::clone(&router),
+        }));
+        let host = crate::cockpit::GuapFlagshipHost::new(cat, rb, Arc::clone(&router));
+
+        for (idx, (target, expected_code)) in [("rb_32003", -32003), ("rb_32602", -32602), ("rb_32601", -32601)]
+            .into_iter()
+            .enumerate()
+        {
+            let card = router
+                .stage_fix(
+                    "mail2mail/mail2mail_convert",
+                    &json!({ "mode": "ok", "target": target }),
+                    "stage for rollback error roundtrip",
+                    "undo",
+                )
+                .unwrap();
+            let executed = router.approve_card(&card.card_id, "test-op").unwrap();
+            let gui_resp = gui_reg
+                .handle_jsonrpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 700 + idx,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "router.rollback_card",
+                        "arguments": { "card_id": executed.card_id, "dry_run": true }
+                    }
+                }))
+                .unwrap();
+            assert_eq!(
+                gui_resp["error"]["code"],
+                json!(expected_code),
+                "RollbackCardGuiAction (target={target}) returned {gui_resp}"
+            );
+
+            if expected_code == -32003 {
+                let cockpit_err = host
+                    .undo_executed_card(&executed.card_id, "cockpit-op")
+                    .expect("host handles undo")
+                    .expect_err("mock -32003 rollback must return Err");
+                assert!(
+                    cockpit_err.contains("SAFETY REFUSAL"),
+                    "expected SAFETY REFUSAL in cockpit undo error, got: {cockpit_err}"
+                );
+            }
+        }
     }
 }

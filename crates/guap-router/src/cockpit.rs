@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use guap_catalog::{CatalogMode, KNOWN_SUITES, Mail2MailRuntimeStatus, SuiteCatalog, probe_mail2mail_runtime};
+use guap_catalog::{
+    CatalogError, CatalogMode, KNOWN_SUITES, Mail2MailRuntimeStatus, SuiteCatalog, probe_mail2mail_runtime,
+};
 use guap_export::ExportFormat;
 use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine};
 use guap_table::{
@@ -317,6 +319,9 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
                 }
             }
             Err(RouterError::PolicyDenied(msg)) => Some(Err(format!("-32003 SAFETY REFUSAL: {msg}"))),
+            Err(RouterError::Catalog(err @ (CatalogError::MutatingBlocked(_) | CatalogError::PolicyDenied(..)))) => {
+                Some(Err(format!("-32003 SAFETY REFUSAL: {err}")))
+            }
             Err(err) => Some(Err(err.to_string())),
         }
     }
@@ -338,6 +343,9 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
                 }
             }
             Err(RouterError::PolicyDenied(msg)) => Some(Err(format!("-32003 SAFETY REFUSAL: {msg}"))),
+            Err(RouterError::Catalog(err @ (CatalogError::MutatingBlocked(_) | CatalogError::PolicyDenied(..)))) => {
+                Some(Err(format!("-32003 SAFETY REFUSAL: {err}")))
+            }
             Err(err) => Some(Err(err.to_string())),
         }
     }
