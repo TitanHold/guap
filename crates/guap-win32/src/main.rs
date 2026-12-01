@@ -214,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn win32_grid_state_loads_all_7_appliance_tabs_and_8_operator_actions() {
+    fn win32_grid_state_loads_all_7_appliance_tabs_and_9_operator_actions() {
         let tmp = tempfile::tempdir().unwrap();
         let args = LaunchArgs {
             offline: true,
@@ -227,7 +227,8 @@ mod tests {
 
         let (providers, actions) = collect_providers_and_actions(&args).unwrap();
         assert_eq!(providers.len(), 7);
-        assert_eq!(actions.len(), 8);
+        assert_eq!(actions.len(), 9);
+        assert!(actions.iter().any(|a| a.command_id() == "router.rollback_card"));
         assert_eq!(providers[0].tool_id(), "runbooks.catalog");
 
         let tab_ids: Vec<String> = providers.iter().map(|p| p.tool_id().to_string()).collect();

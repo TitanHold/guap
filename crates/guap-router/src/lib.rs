@@ -15,9 +15,10 @@ use std::time::Duration;
 use chrono::Utc;
 use guap_catalog::{CatalogError, GuapToolTargetMetadata, SuiteCatalog, TargetContext, TargetProfile, ToolExecMode};
 use guap_export::{
-    CustodyLeaf, ExportFormat, build_custody_manifest, sha256_hex, sha512_hex, write_custody_manifest_json,
+    CustodyLeaf, CustodyManifest, ExportFormat, build_custody_manifest, hash_file_streaming, sha256_hex, sha512_hex,
+    verify_custody_manifest_strict, write_custody_manifest_json,
 };
-use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode};
+use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode, RollbackSnapshot};
 use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary, find_runbook};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
@@ -689,6 +690,281 @@ impl RouterEngine {
         }
     }
 
+    fn verify_card_execution_receipt(&self, card: &ApprovalCard) -> Result<CustodyManifest, RouterError> {
+        let receipts_dir = self.receipts_dir();
+        let receipt_path = receipts_dir.join(format!("{}.receipt.json", card.card_id));
+        let manifest_path = receipts_dir.join(format!("{}.custody.json", card.card_id));
+
+        let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            RouterError::CustodyChainTampered(format!(
+                "missing or unreadable approval custody manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let manifest: CustodyManifest = serde_json::from_str(&manifest_raw).map_err(|e| {
+            RouterError::CustodyChainTampered(format!(
+                "corrupted approval custody manifest '{}': {e}",
+                manifest_path.display()
+            ))
+        })?;
+        verify_custody_manifest_strict(&manifest).map_err(|e| {
+            RouterError::CustodyChainTampered(format!(
+                "approval custody manifest '{}' failed strict verification: {e}",
+                manifest_path.display()
+            ))
+        })?;
+
+        if card.custody_merkle_sha256.as_deref() != Some(manifest.merkle_root_sha256.as_str()) {
+            return Err(RouterError::CustodyChainTampered(format!(
+                "card '{}' SQLite custody_merkle_sha256 ({:?}) does not match on-disk manifest '{}'",
+                card.card_id, card.custody_merkle_sha256, manifest.merkle_root_sha256
+            )));
+        }
+        if manifest.leaves.len() != 1 {
+            return Err(RouterError::CustodyChainTampered(format!(
+                "approval custody manifest '{}' must contain exactly 1 receipt leaf, found {}",
+                manifest_path.display(),
+                manifest.leaves.len()
+            )));
+        }
+
+        let leaf = &manifest.leaves[0];
+        let receipt_bytes = fs::read(&receipt_path).map_err(|e| {
+            RouterError::CustodyChainTampered(format!(
+                "missing or unreadable approval receipt '{}': {e}",
+                receipt_path.display()
+            ))
+        })?;
+        let actual_len = receipt_bytes.len() as u64;
+        let actual_256 = sha256_hex(&receipt_bytes);
+        let actual_512 = sha512_hex(&receipt_bytes);
+        if actual_len != leaf.size_bytes || actual_256 != leaf.sha256 || actual_512 != leaf.sha512 {
+            return Err(RouterError::CustodyChainTampered(format!(
+                "approval receipt '{}' tampered (expected {} bytes/{}, got {} bytes/{})",
+                receipt_path.display(),
+                leaf.size_bytes,
+                leaf.sha256,
+                actual_len,
+                actual_256
+            )));
+        }
+
+        let receipt_json: Value = serde_json::from_slice(&receipt_bytes).map_err(|e| {
+            RouterError::CustodyChainTampered(format!(
+                "invalid JSON in approval receipt '{}': {e}",
+                receipt_path.display()
+            ))
+        })?;
+        if receipt_json.get("card_id").and_then(Value::as_str) != Some(card.card_id.as_str())
+            || receipt_json.get("status").and_then(Value::as_str) != Some("executed")
+        {
+            return Err(RouterError::CustodyChainTampered(format!(
+                "approval receipt '{}' card_id/status mismatch for '{}'",
+                receipt_path.display(),
+                card.card_id
+            )));
+        }
+
+        Ok(manifest)
+    }
+
+    /// Compensating rollback for an `executed` Approval Card using its captured [`RollbackSnapshot`].
+    ///
+    /// Enforces `TargetProfile::UsbForensics` `-32003` lockout, strict custody + on-disk receipt
+    /// verification, `snapshot.restorable`, non-mutating `dry_run`, and atomic SQLite state transitions
+    /// (`executed -> rolling_back -> rolled_back | rollback_failed`) with parent-chained v2 custody.
+    pub fn rollback_card(&self, card_id: &str, actor: &str, dry_run: bool) -> Result<ApprovalCard, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Rolling back remediation cards is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
+
+        let existing = self.get_card(card_id)?;
+        if existing.status != "executed" {
+            return Err(RouterError::InvalidCardState(existing.card_id, existing.status));
+        }
+
+        let approval_manifest = self.verify_card_execution_receipt(&existing)?;
+
+        let snapshot_val = existing
+            .execution_result
+            .as_ref()
+            .and_then(|res| res.get("rollback_snapshot"))
+            .ok_or_else(|| {
+                RouterError::InvalidInput(format!(
+                    "approval card '{}' has no execution_result.rollback_snapshot",
+                    existing.card_id
+                ))
+            })?;
+        let snapshot: RollbackSnapshot = serde_json::from_value(snapshot_val.clone()).map_err(|e| {
+            RouterError::InvalidInput(format!(
+                "approval card '{}' has invalid rollback_snapshot: {e}",
+                existing.card_id
+            ))
+        })?;
+        if !snapshot.restorable {
+            return Err(RouterError::InvalidInput(format!(
+                "approval card '{}' rollback snapshot '{}' is marked non-restorable",
+                existing.card_id, snapshot.snapshot_id
+            )));
+        }
+
+        if dry_run {
+            let outcome = self
+                .catalog
+                .rollback_tool(&existing.suite_id, &snapshot, ToolExecMode::DryRunPreview)?;
+            let mut preview_card = existing;
+            let mut exec_obj = preview_card.execution_result.take().unwrap_or_else(|| json!({}));
+            if !exec_obj.is_object() {
+                exec_obj = json!({ "execution_result": exec_obj });
+            }
+            if let Some(map) = exec_obj.as_object_mut() {
+                map.insert("rollback_dry_run_preview".to_string(), outcome.payload);
+            }
+            preview_card.execution_result = Some(exec_obj);
+            return Ok(preview_card);
+        }
+
+        // Atomically transition executed -> rolling_back inside BEGIN IMMEDIATE so concurrent
+        // callers or cockpit clicks cannot double-execute compensating rollback.
+        let mut card = {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let claimed = tx.execute(
+                "UPDATE approval_cards SET status = 'rolling_back' WHERE card_id = ?1 AND status = 'executed'",
+                params![card_id],
+            )?;
+            let row = tx
+                .query_row(
+                    "SELECT card_id, created_at, status, suite_id, tool_id, rationale, rollback_hint,
+                            arguments_json, dry_run_preview_json, execution_result_json,
+                            custody_merkle_sha256, decided_at
+                     FROM approval_cards WHERE card_id = ?1",
+                    params![card_id],
+                    map_card_row,
+                )
+                .optional()?
+                .ok_or_else(|| RouterError::CardNotFound(card_id.to_string()))?;
+            if claimed == 0 {
+                return Err(RouterError::InvalidCardState(card_id.to_string(), row.status));
+            }
+            tx.commit()?;
+            row
+        };
+
+        let decided_at = Utc::now().to_rfc3339();
+        let outcome_res = self
+            .catalog
+            .rollback_tool(&card.suite_id, &snapshot, ToolExecMode::ApprovedMutating);
+
+        let mut updated_exec = card.execution_result.clone().unwrap_or_else(|| json!({}));
+        if !updated_exec.is_object() {
+            updated_exec = json!({ "execution_result": updated_exec });
+        }
+        let new_status = match outcome_res {
+            Ok(outcome) => {
+                if let Some(map) = updated_exec.as_object_mut() {
+                    map.insert("rollback_result".to_string(), outcome.payload);
+                    map.insert("rolled_back_by".to_string(), json!(actor));
+                    map.insert("rolled_back_at".to_string(), json!(decided_at));
+                }
+                "rolled_back".to_string()
+            }
+            Err(err) => {
+                if let Some(map) = updated_exec.as_object_mut() {
+                    map.insert("rollback_error".to_string(), json!(err.to_string()));
+                    map.insert("rollback_attempted_by".to_string(), json!(actor));
+                    map.insert("rollback_attempted_at".to_string(), json!(decided_at));
+                }
+                "rollback_failed".to_string()
+            }
+        };
+
+        let receipts_dir = self.receipts_dir();
+        let rollback_receipt_path = receipts_dir.join(format!("{}.rollback.receipt.json", card.card_id));
+        let rollback_manifest_path = receipts_dir.join(format!("{}.rollback.custody.json", card.card_id));
+        let persist_result: Result<(String, String), RouterError> = (|| {
+            fs::create_dir_all(&receipts_dir)?;
+            let receipt_bytes = serde_json::to_vec_pretty(&json!({
+                "card_id": card.card_id,
+                "rolled_back_by": actor,
+                "decided_at": decided_at,
+                "suite_id": card.suite_id,
+                "tool_id": card.tool_id,
+                "snapshot_id": snapshot.snapshot_id,
+                "parent_merkle_sha256": approval_manifest.merkle_root_sha256,
+                "execution_result": updated_exec,
+                "status": new_status,
+            }))?;
+            fs::write(&rollback_receipt_path, &receipt_bytes)?;
+
+            let leaf = CustodyLeaf {
+                index: 0,
+                path: rollback_receipt_path.display().to_string(),
+                size_bytes: receipt_bytes.len() as u64,
+                sha256: sha256_hex(&receipt_bytes),
+                sha512: sha512_hex(&receipt_bytes),
+            };
+            let mut manifest = build_custody_manifest(
+                format!("guap.rollback.{}", card.card_id),
+                env!("CARGO_PKG_VERSION"),
+                vec![leaf],
+            );
+            manifest.chain_from_parent(&approval_manifest);
+            write_custody_manifest_json(&manifest, &rollback_manifest_path)
+                .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+            Ok((manifest.merkle_root_sha256, manifest.merkle_root_sha512))
+        })();
+
+        match persist_result {
+            Ok((merkle_256, merkle_512)) => {
+                let exec_str = serde_json::to_string(&updated_exec)?;
+                let manifest_path_str = rollback_manifest_path.display().to_string();
+                {
+                    let mut conn = self.lock_conn();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    tx.execute(
+                        "UPDATE approval_cards
+                         SET status = ?1, execution_result_json = ?2, custody_merkle_sha256 = ?3, decided_at = ?4
+                         WHERE card_id = ?5 AND status = 'rolling_back'",
+                        params![new_status, exec_str, merkle_256, decided_at, card.card_id],
+                    )?;
+                    insert_custody_entry_in_tx(
+                        &tx,
+                        actor,
+                        &format!("rollback_card:{new_status}"),
+                        &card.tool_id,
+                        &merkle_256,
+                        &merkle_512,
+                        &manifest_path_str,
+                    )?;
+                    tx.commit()?;
+                }
+
+                card.status = new_status;
+                card.execution_result = Some(updated_exec);
+                card.custody_merkle_sha256 = Some(merkle_256);
+                card.decided_at = Some(decided_at);
+                Ok(card)
+            }
+            Err(persist_err) => {
+                if let Some(map) = updated_exec.as_object_mut() {
+                    map.insert("receipt_error".to_string(), json!(persist_err.to_string()));
+                }
+                let exec_str = serde_json::to_string(&updated_exec).unwrap_or_else(|_| "{}".to_string());
+                let conn = self.lock_conn();
+                let _ = conn.execute(
+                    "UPDATE approval_cards
+                     SET status = ?1, execution_result_json = ?2, decided_at = ?3
+                     WHERE card_id = ?4 AND status = 'rolling_back'",
+                    params![new_status, exec_str, decided_at, card.card_id],
+                );
+                Err(persist_err)
+            }
+        }
+    }
+
     pub fn reject_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
         let decided_at = Utc::now().to_rfc3339();
         let reject_note = json!({ "rejected_by": actor, "decided_at": decided_at });
@@ -1133,6 +1409,61 @@ impl RouterEngine {
                     entry.receipt_id, entry.entry_hash
                 )));
             }
+            if !entry.manifest_path.starts_with("memory://") {
+                let manifest_path = Path::new(&entry.manifest_path);
+                let manifest_raw = fs::read_to_string(manifest_path).map_err(|e| {
+                    RouterError::CustodyChainTampered(format!(
+                        "entry #{idx} ('{}') manifest '{}' unreadable: {e}",
+                        entry.receipt_id, entry.manifest_path
+                    ))
+                })?;
+                let manifest: CustodyManifest = serde_json::from_str(&manifest_raw).map_err(|e| {
+                    RouterError::CustodyChainTampered(format!(
+                        "entry #{idx} ('{}') manifest '{}' invalid JSON: {e}",
+                        entry.receipt_id, entry.manifest_path
+                    ))
+                })?;
+                verify_custody_manifest_strict(&manifest).map_err(|e| {
+                    RouterError::CustodyChainTampered(format!(
+                        "entry #{idx} ('{}') manifest '{}' failed strict custody verification: {e}",
+                        entry.receipt_id, entry.manifest_path
+                    ))
+                })?;
+                if manifest.merkle_root_sha256 != entry.merkle_sha256
+                    || manifest.merkle_root_sha512 != entry.merkle_sha512
+                {
+                    return Err(RouterError::CustodyChainTampered(format!(
+                        "entry #{idx} ('{}') Merkle root mismatch against manifest '{}'",
+                        entry.receipt_id, entry.manifest_path
+                    )));
+                }
+                for leaf in &manifest.leaves {
+                    if leaf.path.starts_with("memory://") {
+                        continue;
+                    }
+                    let leaf_p = Path::new(&leaf.path);
+                    let resolved_leaf = if leaf_p.is_absolute() || leaf_p.exists() {
+                        leaf_p.to_path_buf()
+                    } else if let Some(parent) = manifest_path.parent() {
+                        let joined = parent.join(leaf_p);
+                        if joined.exists() { joined } else { leaf_p.to_path_buf() }
+                    } else {
+                        leaf_p.to_path_buf()
+                    };
+                    let (size_bytes, s256, s512) = hash_file_streaming(&resolved_leaf).map_err(|e| {
+                        RouterError::CustodyChainTampered(format!(
+                            "entry #{idx} ('{}') leaf '{}' unreadable: {e}",
+                            entry.receipt_id, leaf.path
+                        ))
+                    })?;
+                    if size_bytes != leaf.size_bytes || s256 != leaf.sha256 || s512 != leaf.sha512 {
+                        return Err(RouterError::CustodyChainTampered(format!(
+                            "entry #{idx} ('{}') leaf '{}' digest/size mismatch (expected {} bytes/{}, got {} bytes/{})",
+                            entry.receipt_id, leaf.path, leaf.size_bytes, leaf.sha256, size_bytes, s256
+                        )));
+                    }
+                }
+            }
             expected_prev = entry.entry_hash;
         }
         Ok(())
@@ -1219,7 +1550,10 @@ impl RouterEngine {
         actions.push(Arc::new(ApproveCardGuiAction {
             router: Arc::clone(&router),
         }));
-        actions.push(Arc::new(RejectCardGuiAction { router }));
+        actions.push(Arc::new(RejectCardGuiAction {
+            router: Arc::clone(&router),
+        }));
+        actions.push(Arc::new(RollbackCardGuiAction { router }));
         actions
     }
 }
@@ -1710,6 +2044,7 @@ impl ActionCommand for FindToolsMetaTool {
                 "domain": { "type": "string", "description": "Optional domain filter (system, network, forensics, desktop, storage, browser, mail, mobile, backup)" },
                 "suite": { "type": "string", "description": "Optional suite ID (e.g. sys2rust, net2rust, forensics2rust)" },
                 "read_only_only": { "type": "boolean", "default": false },
+                "available_only": { "type": "boolean", "default": false },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 5, "default": 5 }
             },
             "required": ["query"]
@@ -1794,6 +2129,9 @@ impl ActionCommand for CallReadonlyMetaTool {
                 RouterError::Catalog(CatalogError::MutatingBlocked(msg)) => McpToolError::PolicyDenied(msg),
                 RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
                 RouterError::Catalog(CatalogError::ToolNotFound(msg)) => McpToolError::NotFound(msg),
+                RouterError::Catalog(err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..))) => {
+                    McpToolError::InvalidParams(err.to_string())
+                }
                 other => McpToolError::ExecutionFailed(other.to_string()),
             })
     }
@@ -1845,7 +2183,10 @@ impl ActionCommand for StageFixMetaTool {
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing string 'rationale'".to_string()))?;
         let rollback_hint = args.get("rollback_hint").and_then(Value::as_str).unwrap_or("");
-        let sub_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        let sub_args = match args.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) => v.clone(),
+        };
 
         if dry_run {
             let preview = self
@@ -1854,6 +2195,9 @@ impl ActionCommand for StageFixMetaTool {
                 .call_tool(tool, &sub_args, ToolExecMode::DryRunPreview)
                 .map_err(|e| match e {
                     CatalogError::NotMutating(msg) => McpToolError::InvalidParams(msg),
+                    err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..)) => {
+                        McpToolError::InvalidParams(err.to_string())
+                    }
                     CatalogError::ToolNotFound(msg) => McpToolError::NotFound(msg),
                     other => McpToolError::ExecutionFailed(other.to_string()),
                 })?;
@@ -1870,7 +2214,11 @@ impl ActionCommand for StageFixMetaTool {
             .router
             .stage_fix(tool, &sub_args, rationale, rollback_hint)
             .map_err(|e| match e {
+                RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
                 RouterError::Catalog(CatalogError::NotMutating(msg)) => McpToolError::InvalidParams(msg),
+                RouterError::Catalog(err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..))) => {
+                    McpToolError::InvalidParams(err.to_string())
+                }
                 RouterError::Catalog(CatalogError::ToolNotFound(msg)) => McpToolError::NotFound(msg),
                 other => McpToolError::ExecutionFailed(other.to_string()),
             })?;
@@ -2104,6 +2452,53 @@ impl ActionCommand for RejectCardGuiAction {
             .router
             .reject_card(card_id, "gui-operator")
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+        Ok(serde_json::to_value(updated)?)
+    }
+}
+
+struct RollbackCardGuiAction {
+    router: Arc<RouterEngine>,
+}
+
+impl ActionCommand for RollbackCardGuiAction {
+    fn command_id(&self) -> &'static str {
+        "router.rollback_card"
+    }
+
+    fn description(&self) -> &'static str {
+        "Human operator rollback: execute compensating rollback for an executed Approval Card and record Merkle custody receipt"
+    }
+
+    fn risk_level(&self) -> ActionRiskLevel {
+        ActionRiskLevel::PrivilegedMutating
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "card_id": { "type": "string" }
+            },
+            "required": ["card_id"]
+        })
+    }
+
+    fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        let card_id = args
+            .get("card_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| McpToolError::InvalidParams("missing 'card_id'".to_string()))?;
+        let updated = self
+            .router
+            .rollback_card(card_id, "gui-operator", dry_run)
+            .map_err(|e| match e {
+                RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
+                RouterError::CardNotFound(msg) => McpToolError::NotFound(msg),
+                RouterError::InvalidCardState(..) | RouterError::InvalidInput(..) => {
+                    McpToolError::InvalidParams(e.to_string())
+                }
+                other => McpToolError::ExecutionFailed(other.to_string()),
+            })?;
         Ok(serde_json::to_value(updated)?)
     }
 }
@@ -3094,5 +3489,321 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(live_only_call["error"]["code"], json!(-32003));
+    }
+
+    #[test]
+    fn find_tools_available_only_schema_meta_budget_and_invalid_arguments_map_to_32602() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
+        let mcp = RouterEngine::build_mcp_registry(Arc::clone(&router));
+
+        // 1. 6 meta-tools remain < 4,800 bytes and declare available_only
+        let tools_json = mcp.list_tools();
+        let arr = tools_json.as_array().unwrap();
+        assert_eq!(arr.len(), META_TOOL_COUNT);
+        let serialized = serde_json::to_string(&tools_json).unwrap();
+        assert!(
+            serialized.len() < 4_800,
+            "6 meta-tools exceeded 4,800-byte cap: {} bytes",
+            serialized.len()
+        );
+        let find_tools_def = arr
+            .iter()
+            .find(|t| t["name"] == json!("guap_find_tools"))
+            .expect("guap_find_tools present");
+        assert_eq!(
+            find_tools_def["inputSchema"]["properties"]["available_only"]["type"],
+            json!("boolean")
+        );
+
+        // 2. Non-boolean available_only fails outer JSON-RPC schema validation with -32602
+        let bad_avail = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_find_tools",
+                    "arguments": { "query": "disk", "available_only": "yes" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(bad_avail["error"]["code"], json!(-32602));
+
+        // 3. InvalidArguments in CallReadonlyMetaTool and StageFixMetaTool map to McpToolError::InvalidParams (-32602)
+        let ro_tool = CallReadonlyMetaTool {
+            router: Arc::clone(&router),
+        };
+        let ro_err = ro_tool
+            .execute(
+                &json!({ "tool": "fs2rust/disk_smart_view", "arguments": "not-an-object" }),
+                false,
+            )
+            .expect_err("non-object arguments must map to InvalidParams");
+        assert!(matches!(ro_err, McpToolError::InvalidParams(_)));
+
+        let stage_tool = StageFixMetaTool {
+            router: Arc::clone(&router),
+        };
+        let stage_dry_err = stage_tool
+            .execute(
+                &json!({
+                    "tool": "sys2rust/service_set_start_mode",
+                    "arguments": 123,
+                    "rationale": "bad args"
+                }),
+                true,
+            )
+            .expect_err("non-object arguments in dry_run StageFix must map to InvalidParams");
+        assert!(matches!(stage_dry_err, McpToolError::InvalidParams(_)));
+
+        let stage_live_err = stage_tool
+            .execute(
+                &json!({
+                    "tool": "sys2rust/service_set_start_mode",
+                    "arguments": ["array"],
+                    "rationale": "bad args"
+                }),
+                false,
+            )
+            .expect_err("non-object arguments in live StageFix must map to InvalidParams");
+        assert!(matches!(stage_live_err, McpToolError::InvalidParams(_)));
+
+        // 4. Value::Null arguments in StageFixMetaTool normalizes to {}
+        let staged_null_resp = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_stage_fix",
+                    "arguments": {
+                        "tool": "sys2rust/service_set_start_mode",
+                        "arguments": null,
+                        "rationale": "null arguments normalization"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(staged_null_resp["result"]["isError"], json!(false));
+        let cards = router.list_cards(Some("pending")).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].arguments, json!({}));
+
+        // 5. gui_operator_actions exposes 9 actions including router.rollback_card
+        let gui_actions = RouterEngine::gui_operator_actions(Arc::clone(&router));
+        assert_eq!(gui_actions.len(), 9);
+        assert!(gui_actions.iter().any(|a| a.command_id() == "router.rollback_card"));
+    }
+
+    #[test]
+    fn rollback_card_end_to_end_race_tamper_non_restorable_and_usb_forensics() {
+        use std::sync::Barrier;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(
+            RouterEngine::new(
+                RouterConfig {
+                    state_dir: tmp.path().to_path_buf(),
+                    in_memory_db: false,
+                    ..RouterConfig::default()
+                },
+                Arc::clone(&cat),
+                Arc::clone(&rb),
+            )
+            .unwrap(),
+        );
+
+        // 1. E2E stage_fix -> approve_card -> rollback_card(dry_run=true) -> rollback_card(dry_run=false) -> verify_custody_chain
+        let staged = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Disable unused Fax service",
+                "Restore Fax start mode",
+            )
+            .unwrap();
+        assert_eq!(staged.dry_run_preview["rollback_snapshot"]["restorable"], json!(true));
+
+        let executed = router.approve_card(&staged.card_id, "e2e-operator").unwrap();
+        assert_eq!(executed.status, "executed");
+        assert_eq!(
+            executed
+                .execution_result
+                .as_ref()
+                .and_then(|v| v.get("rollback_snapshot"))
+                .and_then(|s| s.get("restorable")),
+            Some(&json!(true))
+        );
+
+        // Dry-run rollback must NOT mutate SQLite or custody_log or create rollback receipt
+        let preview = router.rollback_card(&executed.card_id, "e2e-operator", true).unwrap();
+        assert_eq!(preview.status, "executed");
+        assert_eq!(
+            preview
+                .execution_result
+                .as_ref()
+                .and_then(|v| v.get("rollback_dry_run_preview"))
+                .and_then(|p| p.get("would_rollback")),
+            Some(&json!(true))
+        );
+        assert_eq!(router.get_card(&executed.card_id).unwrap().status, "executed");
+        assert_eq!(router.list_custody_entries().unwrap().len(), 1);
+        assert!(
+            !router
+                .receipts_dir()
+                .join(format!("{}.rollback.receipt.json", executed.card_id))
+                .exists()
+        );
+
+        // Tampered approval receipt must be rejected BEFORE invoking downstream suite
+        let receipt_path = router.receipts_dir().join(format!("{}.receipt.json", executed.card_id));
+        let original_receipt = fs::read(&receipt_path).unwrap();
+        fs::write(&receipt_path, b"{\"tampered\":true}").unwrap();
+        let tamper_err = router
+            .rollback_card(&executed.card_id, "e2e-operator", false)
+            .expect_err("tampered approval receipt must be rejected");
+        assert!(matches!(tamper_err, RouterError::CustodyChainTampered(_)));
+        assert_eq!(router.get_card(&executed.card_id).unwrap().status, "executed");
+        // Restore genuine receipt and verify custody chain
+        fs::write(&receipt_path, &original_receipt).unwrap();
+        router.verify_custody_chain().unwrap();
+
+        // Live rollback succeeds, chains v2 custody manifest, and passes verify_custody_chain()
+        let rolled_back = router.rollback_card(&executed.card_id, "e2e-operator", false).unwrap();
+        assert_eq!(rolled_back.status, "rolled_back");
+        assert_eq!(
+            rolled_back
+                .execution_result
+                .as_ref()
+                .and_then(|v| v.get("rollback_result"))
+                .and_then(|r| r.get("rolled_back")),
+            Some(&json!(true))
+        );
+        let rb_receipt_path = router
+            .receipts_dir()
+            .join(format!("{}.rollback.receipt.json", executed.card_id));
+        let rb_manifest_path = router
+            .receipts_dir()
+            .join(format!("{}.rollback.custody.json", executed.card_id));
+        assert!(rb_receipt_path.is_file());
+        assert!(rb_manifest_path.is_file());
+
+        let approval_manifest: CustodyManifest = serde_json::from_str(
+            &fs::read_to_string(router.receipts_dir().join(format!("{}.custody.json", executed.card_id))).unwrap(),
+        )
+        .unwrap();
+        let rb_manifest: CustodyManifest =
+            serde_json::from_str(&fs::read_to_string(&rb_manifest_path).unwrap()).unwrap();
+        verify_custody_manifest_strict(&rb_manifest).unwrap();
+        assert!(rb_manifest.verify_parent_link(&approval_manifest));
+
+        let custody_entries = router.list_custody_entries().unwrap();
+        assert_eq!(custody_entries.len(), 2);
+        assert_eq!(custody_entries[0].operation, "rollback_card:rolled_back");
+        router.verify_custody_chain().unwrap();
+
+        // Tampering the on-disk .rollback.receipt.json must fail verify_custody_chain()
+        let saved_rb_receipt = fs::read(&rb_receipt_path).unwrap();
+        fs::write(&rb_receipt_path, b"corrupted-rollback-receipt").unwrap();
+        assert!(matches!(
+            router.verify_custody_chain(),
+            Err(RouterError::CustodyChainTampered(_))
+        ));
+        fs::write(&rb_receipt_path, &saved_rb_receipt).unwrap();
+        router.verify_custody_chain().unwrap();
+
+        // Re-rolling back a rolled_back card must fail with InvalidCardState
+        assert!(matches!(
+            router.rollback_card(&executed.card_id, "e2e-operator", false),
+            Err(RouterError::InvalidCardState(_, ref st)) if st == "rolled_back"
+        ));
+
+        // 2. Concurrent 4-thread rollback_card race: exactly 1 succeeds, 3 receive InvalidCardState
+        let race_staged = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Spooler" }),
+                "Concurrency rollback test",
+                "Restore Spooler",
+            )
+            .unwrap();
+        let race_exec = router.approve_card(&race_staged.card_id, "race-op").unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let r = Arc::clone(&router);
+            let b = Arc::clone(&barrier);
+            let cid = race_exec.card_id.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                r.rollback_card(&cid, &format!("rb-op-{idx}"), false)
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut invalid_state_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(c) => {
+                    assert_eq!(c.status, "rolled_back");
+                    ok_count += 1;
+                }
+                Err(RouterError::InvalidCardState(_, _)) => invalid_state_count += 1,
+                Err(other) => panic!("unexpected concurrent rollback_card error: {other}"),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(invalid_state_count, 3);
+        router.verify_custody_chain().unwrap();
+
+        // 3. Non-restorable card is rejected with RouterError::InvalidInput
+        let irrev_staged = router
+            .stage_fix(
+                "net2rust/sockets.close-tcp",
+                &json!({ "target": "127.0.0.1:8080" }),
+                "Close stale socket",
+                "Irreversible",
+            )
+            .unwrap();
+        let irrev_exec = router.approve_card(&irrev_staged.card_id, "e2e-operator").unwrap();
+        assert!(matches!(
+            router.rollback_card(&irrev_exec.card_id, "e2e-operator", false),
+            Err(RouterError::InvalidInput(_))
+        ));
+
+        // 4. TargetProfile::UsbForensics locks out rollback_card with PolicyDenied (-32003)
+        let mut usb_cfg = RouterConfig::ephemeral(tmp.path().join("usb_state"));
+        usb_cfg.target_profile = TargetProfile::UsbForensics;
+        let usb_router = Arc::new(RouterEngine::new(usb_cfg, cat, rb).unwrap());
+        assert!(matches!(
+            usb_router.rollback_card(&executed.card_id, "usb-op", false),
+            Err(RouterError::PolicyDenied(_))
+        ));
+        let rb_gui = RollbackCardGuiAction {
+            router: Arc::clone(&usb_router),
+        };
+        let gui_err = rb_gui
+            .execute(&json!({ "card_id": executed.card_id }), false)
+            .expect_err("UsbForensics must block RollbackCardGuiAction");
+        assert!(matches!(gui_err, McpToolError::PolicyDenied(_)));
+        let mut gui_reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        gui_reg.register_action(Arc::new(rb_gui));
+        let gui_rpc_err = gui_reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {
+                    "name": "router.rollback_card",
+                    "arguments": { "card_id": executed.card_id, "confirm_destructive": true }
+                }
+            }))
+            .unwrap();
+        assert_eq!(gui_rpc_err["error"]["code"], json!(-32003));
     }
 }

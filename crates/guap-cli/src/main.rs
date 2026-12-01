@@ -261,7 +261,7 @@ pub enum RunbookCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ApprovalsCommand {
-    /// List Approval Cards (optionally filtered by status: pending, executed, rejected, failed)
+    /// List Approval Cards (optionally filtered by status: pending, executed, rolled_back, rollback_failed, rejected, failed)
     List {
         #[arg(long)]
         status: Option<String>,
@@ -283,6 +283,16 @@ pub enum ApprovalsCommand {
     /// Reject a pending Card without applying changes
     Reject {
         card_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compensating rollback for an executed Approval Card using its captured RollbackSnapshot
+    Rollback {
+        card_id: String,
+        /// Preview the compensating rollback without mutating state or SQLite
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -858,6 +868,24 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
             ApprovalsCommand::Reject { card_id, json: _ } => {
                 let card = router.reject_card(card_id, "cli-operator")?;
                 println!("{}", serde_json::to_string_pretty(&card)?);
+            }
+            ApprovalsCommand::Rollback {
+                card_id,
+                dry_run,
+                json: as_json,
+            } => {
+                let card = router.rollback_card(card_id, "cli-operator", *dry_run)?;
+                if *as_json {
+                    println!("{}", serde_json::to_string_pretty(&card)?);
+                } else {
+                    println!(
+                        "Card {} [{}] ({}) · dry_run={}",
+                        card.card_id, card.status, card.tool_id, dry_run
+                    );
+                    if let Some(ref res) = card.execution_result {
+                        println!("{}", serde_json::to_string_pretty(res)?);
+                    }
+                }
             }
         },
         Commands::Job { action } => match action {
@@ -1673,5 +1701,102 @@ mod tests {
         ])
         .unwrap();
         run_cli(&bundle_verify_cli).unwrap();
+    }
+
+    #[test]
+    fn cli_approvals_rollback_dry_run_and_live_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_str = tmp.path().display().to_string();
+
+        let stage_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "stage",
+            "sys2rust/service_set_start_mode",
+            "--args",
+            r#"{"target":"Fax"}"#,
+            "--rationale",
+            "CLI rollback test",
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&stage_cli).unwrap();
+
+        let router = build_stack(&stage_cli).unwrap();
+        let cards = router.list_cards(Some("pending")).unwrap();
+        assert_eq!(cards.len(), 1);
+        let card_id = cards[0].card_id.clone();
+        drop(router);
+
+        let approve_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "approvals",
+            "approve",
+            &card_id,
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&approve_cli).unwrap();
+
+        let rollback_dry_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "approvals",
+            "rollback",
+            &card_id,
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rollback_dry_cli.command,
+            Commands::Approvals {
+                action: ApprovalsCommand::Rollback {
+                    dry_run: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+        run_cli(&rollback_dry_cli).unwrap();
+
+        let router_after_dry = build_stack(&rollback_dry_cli).unwrap();
+        assert_eq!(router_after_dry.get_card(&card_id).unwrap().status, "executed");
+        drop(router_after_dry);
+
+        let rollback_live_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            &state_str,
+            "approvals",
+            "rollback",
+            &card_id,
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            rollback_live_cli.command,
+            Commands::Approvals {
+                action: ApprovalsCommand::Rollback {
+                    dry_run: false,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+        run_cli(&rollback_live_cli).unwrap();
+
+        let router_after_live = build_stack(&rollback_live_cli).unwrap();
+        let final_card = router_after_live.get_card(&card_id).unwrap();
+        assert_eq!(final_card.status, "rolled_back");
+        router_after_live.verify_custody_chain().unwrap();
     }
 }

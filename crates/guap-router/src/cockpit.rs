@@ -12,7 +12,7 @@ use guap_table::{
 };
 use serde_json::Value;
 
-use crate::RouterEngine;
+use crate::{ApprovalCard, RouterEngine, RouterError};
 
 /// Flagship `SuiteWorkbenchHost` backing `guap-win32` and `guap-iced`.
 pub struct GuapFlagshipHost {
@@ -62,6 +62,55 @@ impl GuapFlagshipHost {
     /// Returns the underlying `RouterEngine`.
     pub fn router(&self) -> &Arc<RouterEngine> {
         &self.router
+    }
+
+    fn card_to_view_model(&self, card: &ApprovalCard) -> ApprovalCardViewModel {
+        let is_reversible = card
+            .execution_result
+            .as_ref()
+            .and_then(|v| v.get("rollback_snapshot"))
+            .or_else(|| card.dry_run_preview.get("rollback_snapshot"))
+            .and_then(|s| s.get("restorable"))
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        let rollback = if is_reversible {
+            RollbackContract::ReversibleSnapshot {
+                snapshot_manifest_path: self
+                    .router
+                    .receipts_dir()
+                    .join(format!("{}.custody.json", card.card_id))
+                    .display()
+                    .to_string(),
+            }
+        } else {
+            RollbackContract::IrreversibleConfirmToken {
+                required_token: "CONFIRM".to_string(),
+            }
+        };
+
+        let status = match card.status.as_str() {
+            "pending" => ApprovalStatus::Pending,
+            "executed" => ApprovalStatus::Executed {
+                custody_root_sha256: card.custody_merkle_sha256.clone().unwrap_or_default(),
+                can_undo: is_reversible,
+            },
+            "rolled_back" => ApprovalStatus::RolledBack,
+            "rejected" => ApprovalStatus::Rejected,
+            _ => ApprovalStatus::Pending,
+        };
+
+        ApprovalCardViewModel {
+            card_id: card.card_id.clone(),
+            suite: card.suite_id.clone(),
+            tool_name: card.tool_id.clone(),
+            cli_preview: format!("guap stage {} --args '{}'", card.tool_id, card.arguments),
+            json_rpc_args: card.arguments.to_string(),
+            dry_run_diff_summary: vec![card.dry_run_preview.to_string()],
+            validation_warnings: Vec::new(),
+            rollback,
+            status,
+        }
     }
 }
 
@@ -248,28 +297,49 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
             )
             .map_err(|e| e.to_string())?;
 
-        let lower = tool_id.to_ascii_lowercase();
-        let rollback = if lower.contains("flash") || lower.contains("mirror") {
-            RollbackContract::IrreversibleConfirmToken {
-                required_token: "CONFIRM".to_string(),
-            }
-        } else {
-            RollbackContract::ReversibleSnapshot {
-                snapshot_manifest_path: format!("custody/{}.json", card.card_id),
-            }
-        };
+        Ok(self.card_to_view_model(&card))
+    }
 
-        Ok(ApprovalCardViewModel {
-            card_id: card.card_id,
-            suite: card.suite_id,
-            tool_name: card.tool_id,
-            cli_preview: format!("guap stage {tool_id} --args '{args}'"),
-            json_rpc_args: args.to_string(),
-            dry_run_diff_summary: vec![card.dry_run_preview.to_string()],
-            validation_warnings: Vec::new(),
-            rollback,
-            status: ApprovalStatus::Pending,
-        })
+    fn approve_mutating_card(&self, card_id: &str, actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+        match self.router.approve_card(card_id, actor) {
+            Ok(card) => {
+                if card.status == "failed" {
+                    let err_msg = card
+                        .execution_result
+                        .as_ref()
+                        .and_then(|v| v.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("mutating action execution failed")
+                        .to_string();
+                    Some(Err(err_msg))
+                } else {
+                    Some(Ok(self.card_to_view_model(&card)))
+                }
+            }
+            Err(RouterError::PolicyDenied(msg)) => Some(Err(format!("-32003 SAFETY REFUSAL: {msg}"))),
+            Err(err) => Some(Err(err.to_string())),
+        }
+    }
+
+    fn undo_executed_card(&self, card_id: &str, actor: &str) -> Option<Result<ApprovalCardViewModel, String>> {
+        match self.router.rollback_card(card_id, actor, false) {
+            Ok(card) => {
+                if card.status == "rollback_failed" {
+                    let err_msg = card
+                        .execution_result
+                        .as_ref()
+                        .and_then(|v| v.get("rollback_error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("compensating rollback failed")
+                        .to_string();
+                    Some(Err(err_msg))
+                } else {
+                    Some(Ok(self.card_to_view_model(&card)))
+                }
+            }
+            Err(RouterError::PolicyDenied(msg)) => Some(Err(format!("-32003 SAFETY REFUSAL: {msg}"))),
+            Err(err) => Some(Err(err.to_string())),
+        }
     }
 }
 
@@ -321,5 +391,73 @@ mod tests {
             host.default_posture(),
         );
         assert!(shell.ai_drawer_open);
+    }
+
+    #[test]
+    fn flagship_host_approves_and_undoes_executed_cards_from_rollback_snapshot_contract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+        let router_cfg = RouterConfig {
+            state_dir: tmp.path().to_path_buf(),
+            ..RouterConfig::default()
+        };
+        let router = Arc::new(RouterEngine::new(router_cfg, Arc::clone(&catalog), Arc::clone(&runbooks)).unwrap());
+        let host = GuapFlagshipHost::new(catalog, runbooks, Arc::clone(&router));
+
+        // 1. Reversible tool derives ReversibleSnapshot from preview rollback_snapshot, approves to Executed{can_undo:true}, and undoes to RolledBack
+        let rev_staged = host
+            .stage_mutating_action("sys2rust/service_set_start_mode", r#"{"target":"Fax"}"#)
+            .expect("stage reversible action");
+        assert!(matches!(rev_staged.status, ApprovalStatus::Pending));
+        assert!(matches!(
+            rev_staged.rollback,
+            RollbackContract::ReversibleSnapshot { .. }
+        ));
+
+        let rev_executed = host
+            .approve_mutating_card(&rev_staged.card_id, "cockpit-op")
+            .expect("host handles approve")
+            .expect("approve succeeds");
+        assert!(matches!(
+            rev_executed.status,
+            ApprovalStatus::Executed {
+                can_undo: true,
+                ref custody_root_sha256,
+            } if !custody_root_sha256.is_empty()
+        ));
+
+        let rev_undone = host
+            .undo_executed_card(&rev_staged.card_id, "cockpit-op")
+            .expect("host handles undo")
+            .expect("undo succeeds");
+        assert_eq!(rev_undone.status, ApprovalStatus::RolledBack);
+        router.verify_custody_chain().unwrap();
+
+        // 2. Irreversible tool derives IrreversibleConfirmToken from preview rollback_snapshot, approves to Executed{can_undo:false}, and rejects undo
+        let irrev_staged = host
+            .stage_mutating_action("net2rust/sockets.close-tcp", r#"{"target":"127.0.0.1:8080"}"#)
+            .expect("stage irreversible action");
+        assert_eq!(
+            irrev_staged.rollback,
+            RollbackContract::IrreversibleConfirmToken {
+                required_token: "CONFIRM".to_string()
+            }
+        );
+
+        let irrev_executed = host
+            .approve_mutating_card(&irrev_staged.card_id, "cockpit-op")
+            .expect("host handles approve")
+            .expect("approve succeeds");
+        assert!(matches!(
+            irrev_executed.status,
+            ApprovalStatus::Executed { can_undo: false, .. }
+        ));
+
+        let undo_err = host
+            .undo_executed_card(&irrev_staged.card_id, "cockpit-op")
+            .expect("host handles undo")
+            .expect_err("non-restorable card must refuse undo");
+        assert!(undo_err.contains("non-restorable"));
     }
 }

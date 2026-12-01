@@ -185,6 +185,9 @@ pub enum CatalogError {
     #[error("safety refusal: tool '{0}' is read-only and does not require staging a fix")]
     NotMutating(String),
 
+    #[error("invalid arguments for '{0}': {1}")]
+    InvalidArguments(String, String),
+
     #[error("downstream MCP timeout after {1}ms calling '{0}'")]
     Timeout(String, u64),
 
@@ -626,7 +629,7 @@ impl SuiteCatalog {
             Value::Null => Map::new(),
             Value::Object(m) => m.clone(),
             _ => {
-                return Err(CatalogError::Execution(
+                return Err(CatalogError::InvalidArguments(
                     tool.qualified_id.clone(),
                     "arguments must be a JSON object".to_string(),
                 ));
@@ -634,14 +637,29 @@ impl SuiteCatalog {
         };
 
         // Strip any caller-supplied confirmation flags on read-only or preview calls
+        // before schema validation so dry-run previews never trip additionalProperties: false.
+        if matches!(exec_mode, ToolExecMode::ReadOnly | ToolExecMode::DryRunPreview) {
+            arg_obj.remove("confirm_destructive");
+        }
+
+        let suite = self
+            .get_suite(&tool.suite_id)
+            .ok_or_else(|| CatalogError::SuiteNotFound(tool.suite_id.clone()))?;
+
+        // Enforce pre-execution JSON Schema validation ONLY on live Ready suites
+        // BEFORE injecting bridge flags (`dry_run` / `confirm_destructive`) and BEFORE
+        // the `!supports_dry_run_arg` preview synthesis so invalid arguments fail with
+        // `-32602` without ever spawning a downstream child process.
+        if self.config.mode != CatalogMode::Offline && suite.availability == SuiteAvailability::Ready {
+            let validation_instance = Value::Object(arg_obj.clone());
+            guap_mcp::validate_against_schema(&tool.input_schema, &validation_instance)
+                .map_err(|e| CatalogError::InvalidArguments(tool.qualified_id.clone(), e.to_string()))?;
+        }
+
         match exec_mode {
-            ToolExecMode::ReadOnly => {
-                arg_obj.remove("confirm_destructive");
-            }
+            ToolExecMode::ReadOnly => {}
             ToolExecMode::DryRunPreview => {
                 arg_obj.insert("dry_run".to_string(), Value::Bool(true));
-                // NEVER escalate a preview into a confirmed mutation
-                arg_obj.remove("confirm_destructive");
             }
             ToolExecMode::ApprovedMutating => {
                 arg_obj.insert("dry_run".to_string(), Value::Bool(false));
@@ -688,9 +706,6 @@ impl SuiteCatalog {
             });
         }
 
-        let suite = self
-            .get_suite(&tool.suite_id)
-            .ok_or_else(|| CatalogError::SuiteNotFound(tool.suite_id.clone()))?;
         let launch = suite
             .launch
             .as_ref()
@@ -741,6 +756,133 @@ impl SuiteCatalog {
             suite_id: tool.suite_id.clone(),
             tool_name: tool.tool_name.clone(),
             qualified_id: tool.qualified_id.clone(),
+            exec_mode: exec_mode_label,
+            simulated: false,
+            payload,
+        })
+    }
+
+    /// Invoke downstream JSON-RPC `"guap/rollback"` using a captured [`guap_mcp::RollbackSnapshot`].
+    pub fn rollback_tool(
+        &self,
+        suite_id: &str,
+        snapshot: &guap_mcp::RollbackSnapshot,
+        exec_mode: ToolExecMode,
+    ) -> Result<ToolCallOutcome, CatalogError> {
+        let qualified_id = format!("{suite_id}/{}", snapshot.action);
+        if exec_mode == ToolExecMode::ReadOnly {
+            return Err(CatalogError::MutatingBlocked(qualified_id));
+        }
+        if !snapshot.restorable {
+            return Err(CatalogError::InvalidArguments(
+                qualified_id,
+                format!("rollback snapshot '{}' is marked non-restorable", snapshot.snapshot_id),
+            ));
+        }
+
+        let suite = self
+            .get_suite(suite_id)
+            .ok_or_else(|| CatalogError::SuiteNotFound(suite_id.to_string()))?;
+
+        let exec_mode_label = match exec_mode {
+            ToolExecMode::ReadOnly => unreachable!(),
+            ToolExecMode::DryRunPreview => "dry_run_preview",
+            ToolExecMode::ApprovedMutating => "approved_mutating",
+        }
+        .to_string();
+
+        if self.config.mode == CatalogMode::Offline {
+            let payload = match exec_mode {
+                ToolExecMode::DryRunPreview => json!({
+                    "dry_run": true,
+                    "would_rollback": true,
+                    "rolled_back": false,
+                    "snapshot_id": snapshot.snapshot_id,
+                    "action": snapshot.action,
+                    "target": snapshot.target,
+                    "restore_hint": snapshot.restore_hint,
+                    "before_state": snapshot.before_state,
+                }),
+                ToolExecMode::ApprovedMutating => json!({
+                    "dry_run": false,
+                    "applied": true,
+                    "rolled_back": true,
+                    "snapshot_id": snapshot.snapshot_id,
+                    "action": snapshot.action,
+                    "target": snapshot.target,
+                    "restore_hint": snapshot.restore_hint,
+                    "restored_state": snapshot.before_state,
+                }),
+                ToolExecMode::ReadOnly => unreachable!(),
+            };
+            return Ok(ToolCallOutcome {
+                suite_id: suite.suite_id.clone(),
+                tool_name: snapshot.action.clone(),
+                qualified_id,
+                exec_mode: exec_mode_label,
+                simulated: true,
+                payload,
+            });
+        }
+
+        let launch = suite
+            .launch
+            .as_ref()
+            .ok_or_else(|| CatalogError::SuiteBinaryUnavailable(suite.suite_id.clone()))?;
+        let extra_flags = build_downstream_extra_flags(suite, self.config.prefer_suite_offline_flag, exec_mode);
+        let params = match exec_mode {
+            ToolExecMode::DryRunPreview => json!({
+                "snapshot": snapshot,
+                "dry_run": true,
+            }),
+            ToolExecMode::ApprovedMutating => json!({
+                "snapshot": snapshot,
+                "dry_run": false,
+                "confirm_destructive": true,
+            }),
+            ToolExecMode::ReadOnly => unreachable!(),
+        };
+
+        let payload_res = invoke_mcp_stdio_method(
+            launch,
+            &extra_flags,
+            "guap/rollback",
+            params.clone(),
+            self.config.call_timeout,
+        );
+
+        let payload = match payload_res {
+            Ok(val) => val,
+            Err(StdioCallError::Other(msg))
+                if exec_mode == ToolExecMode::DryRunPreview
+                    && extra_flags.iter().any(|f| f == "--dry-run-only")
+                    && is_unrecognized_dry_run_only_error(&msg) =>
+            {
+                let mut fallback_flags: Vec<String> =
+                    extra_flags.into_iter().filter(|f| f != "--dry-run-only").collect();
+                if suite.supports_allow_mutating_flag {
+                    fallback_flags.push("--allow-mutating".to_string());
+                }
+                invoke_mcp_stdio_method(
+                    launch,
+                    &fallback_flags,
+                    "guap/rollback",
+                    params,
+                    self.config.call_timeout,
+                )
+                .map_err(|err| match err {
+                    StdioCallError::Timeout(ms) => CatalogError::Timeout(qualified_id.clone(), ms),
+                    StdioCallError::Other(m) => CatalogError::Execution(qualified_id.clone(), m),
+                })?
+            }
+            Err(StdioCallError::Timeout(ms)) => return Err(CatalogError::Timeout(qualified_id, ms)),
+            Err(StdioCallError::Other(msg)) => return Err(CatalogError::Execution(qualified_id, msg)),
+        };
+
+        Ok(ToolCallOutcome {
+            suite_id: suite.suite_id.clone(),
+            tool_name: snapshot.action.clone(),
+            qualified_id,
             exec_mode: exec_mode_label,
             simulated: false,
             payload,
@@ -1788,6 +1930,25 @@ fn invoke_mcp_stdio_call(
     arguments: &Value,
     timeout: Duration,
 ) -> Result<Value, StdioCallError> {
+    invoke_mcp_stdio_method(
+        launch,
+        extra_flags,
+        "tools/call",
+        json!({
+            "name": tool_name,
+            "arguments": arguments
+        }),
+        timeout,
+    )
+}
+
+fn invoke_mcp_stdio_method(
+    launch: &McpLaunchSpec,
+    extra_flags: &[String],
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, StdioCallError> {
     let mut cmd = Command::new(&launch.program);
     cmd.args(&launch.prefix_args)
         .args(extra_flags)
@@ -1858,11 +2019,8 @@ fn invoke_mcp_stdio_call(
     let call_req = json!({
         "jsonrpc": "2.0",
         "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments
-        }
+        "method": method,
+        "params": params
     });
 
     let payload_lines = format!("{init_req}\n{notif}\n{call_req}\n");
@@ -1888,6 +2046,9 @@ fn invoke_mcp_stdio_call(
             if result.get("isError").and_then(Value::as_bool) == Some(true) {
                 let text = extract_mcp_text_content(&result).unwrap_or_else(|| result.to_string());
                 return Err(StdioCallError::Other(text));
+            }
+            if let Some(structured) = result.get("structuredContent").filter(|v| !v.is_null()) {
+                return Ok(structured.clone());
             }
             if let Some(text) = extract_mcp_text_content(&result)
                 && let Ok(parsed_json) = serde_json::from_str::<Value>(&text)
@@ -2167,6 +2328,45 @@ fn synthetic_target_mode(suite_id: &str, tool_name: &str, read_only: bool) -> Ta
     }
 }
 
+fn build_synthetic_rollback_snapshot(tool: &IndexedTool, args: &Value) -> guap_mcp::RollbackSnapshot {
+    let target = args
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&tool.tool_name);
+    let lower = tool.tool_name.to_ascii_lowercase();
+    let irreversible = matches!(tool.tool_name.as_str(), "sockets.close-tcp" | "robocopy2rust_execute")
+        || lower.contains("flash")
+        || lower.contains("mirror");
+    let before_state = json!({
+        "target": target,
+        "synthetic_baseline": true,
+        "previous_arguments": args,
+    });
+    if irreversible {
+        guap_mcp::RollbackSnapshot::non_restorable(
+            &tool.tool_name,
+            target,
+            before_state,
+            format!(
+                "Action '{}' is irreversible in synthetic offline mode",
+                tool.qualified_id
+            ),
+        )
+    } else {
+        guap_mcp::RollbackSnapshot::new(
+            &tool.tool_name,
+            target,
+            before_state,
+            format!(
+                "Restore '{}' pre-execution baseline via guap/rollback",
+                tool.qualified_id
+            ),
+            true,
+        )
+    }
+}
+
 fn build_synthetic_call_payload(tool: &IndexedTool, args: &Value, exec_mode: ToolExecMode) -> Value {
     match exec_mode {
         ToolExecMode::ReadOnly => json!({
@@ -2192,20 +2392,28 @@ fn build_synthetic_call_payload(tool: &IndexedTool, args: &Value, exec_mode: Too
                 }
             ]
         }),
-        ToolExecMode::DryRunPreview => json!({
-            "dry_run": true,
-            "would_apply": true,
-            "target_tool": tool.qualified_id,
-            "preview_summary": format!("Dry-run preview succeeded for {} with zero system changes", tool.qualified_id),
-            "arguments": args
-        }),
-        ToolExecMode::ApprovedMutating => json!({
-            "dry_run": false,
-            "applied": true,
-            "target_tool": tool.qualified_id,
-            "execution_summary": format!("Approved action {} applied cleanly in synthetic offline mode", tool.qualified_id),
-            "arguments": args
-        }),
+        ToolExecMode::DryRunPreview => {
+            let snapshot = build_synthetic_rollback_snapshot(tool, args);
+            json!({
+                "dry_run": true,
+                "would_apply": true,
+                "target_tool": tool.qualified_id,
+                "preview_summary": format!("Dry-run preview succeeded for {} with zero system changes", tool.qualified_id),
+                "arguments": args,
+                "rollback_snapshot": snapshot,
+            })
+        }
+        ToolExecMode::ApprovedMutating => {
+            let snapshot = build_synthetic_rollback_snapshot(tool, args);
+            json!({
+                "dry_run": false,
+                "applied": true,
+                "target_tool": tool.qualified_id,
+                "execution_summary": format!("Approved action {} applied cleanly in synthetic offline mode", tool.qualified_id),
+                "arguments": args,
+                "rollback_snapshot": snapshot,
+            })
+        }
     }
 }
 
@@ -2786,5 +2994,321 @@ for line in sys.stdin:
         assert!(!usb_tools.iter().any(|t| t.tool_name == "hw_battery"));
         assert!(usb_tools.iter().any(|t| t.tool_name == "pe_inspect"));
         assert!(usb_tools.iter().any(|t| t.tool_name == "hive_offline_scan"));
+    }
+
+    #[test]
+    fn ready_suite_validates_schema_before_spawning_and_preserves_32003_precedence() {
+        let sentinel_launch = Some(McpLaunchSpec {
+            program: PathBuf::from("/nonexistent/guap-sentinel-should-never-spawn"),
+            prefix_args: Vec::new(),
+        });
+        let suites = vec![DiscoveredSuite {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            version: "0.1.0".to_string(),
+            description: "Sentinel Ready suite".to_string(),
+            availability: SuiteAvailability::Ready,
+            launch: sentinel_launch,
+            supports_allow_mutating_flag: true,
+            supports_offline_flag: true,
+            readonly_count: 0,
+            mutating_count: 0,
+        }];
+        let tools = vec![
+            IndexedTool {
+                suite_id: "sys2rust".to_string(),
+                portal: "sys2rust".to_string(),
+                domain: "system".to_string(),
+                tool_name: "strict_ro".to_string(),
+                qualified_id: "sys2rust/strict_ro".to_string(),
+                description: "Strict read-only tool".to_string(),
+                read_only: true,
+                destructive: false,
+                supports_dry_run_arg: false,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "minLength": 2 },
+                        "mode": { "type": "string", "enum": ["fast", "deep"] }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                keywords: vec!["strict".to_string()],
+                target_metadata: GuapToolTargetMetadata::default(),
+            },
+            IndexedTool {
+                suite_id: "sys2rust".to_string(),
+                portal: "sys2rust".to_string(),
+                domain: "system".to_string(),
+                tool_name: "strict_mut".to_string(),
+                qualified_id: "sys2rust/strict_mut".to_string(),
+                description: "Strict mutating tool with native dry_run".to_string(),
+                read_only: false,
+                destructive: true,
+                supports_dry_run_arg: true,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "minLength": 1 },
+                        "dry_run": { "type": "boolean", "default": false },
+                        "confirm_destructive": { "type": "boolean", "default": false }
+                    },
+                    "required": ["target"],
+                    "additionalProperties": false
+                }),
+                keywords: vec!["strict".to_string()],
+                target_metadata: GuapToolTargetMetadata::default(),
+            },
+            IndexedTool {
+                suite_id: "sys2rust".to_string(),
+                portal: "sys2rust".to_string(),
+                domain: "system".to_string(),
+                tool_name: "no_dry_run_mut".to_string(),
+                qualified_id: "sys2rust/no_dry_run_mut".to_string(),
+                description: "Strict mutating tool without native dry_run".to_string(),
+                read_only: false,
+                destructive: true,
+                supports_dry_run_arg: false,
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "minLength": 1 }
+                    },
+                    "required": ["target"],
+                    "additionalProperties": false
+                }),
+                keywords: vec!["strict".to_string()],
+                target_metadata: GuapToolTargetMetadata::default(),
+            },
+        ];
+        let cat = SuiteCatalog::finalize_indexes(suites, tools, CatalogConfig::default());
+
+        // 1. Missing required / extra unknown property / wrong type / non-object args reject with InvalidArguments WITHOUT spawning
+        let err_missing = cat
+            .call_tool("sys2rust/strict_ro", &json!({}), ToolExecMode::ReadOnly)
+            .expect_err("missing required field must reject before spawn");
+        assert!(matches!(err_missing, CatalogError::InvalidArguments(..)));
+
+        let err_extra = cat
+            .call_tool(
+                "sys2rust/strict_ro",
+                &json!({ "name": "ok", "bogus": 1 }),
+                ToolExecMode::ReadOnly,
+            )
+            .expect_err("additionalProperties: false must reject before spawn");
+        assert!(matches!(err_extra, CatalogError::InvalidArguments(..)));
+
+        let err_non_obj = cat
+            .call_tool("sys2rust/strict_ro", &json!(["not", "object"]), ToolExecMode::ReadOnly)
+            .expect_err("non-object args must reject with InvalidArguments");
+        assert!(matches!(err_non_obj, CatalogError::InvalidArguments(..)));
+
+        // 2. -32003 (MutatingBlocked) takes precedence over -32602 (InvalidArguments)
+        let err_tier = cat
+            .call_tool("sys2rust/strict_mut", &json!({}), ToolExecMode::ReadOnly)
+            .expect_err("ReadOnly call to mutating tool with invalid args must yield MutatingBlocked");
+        assert!(matches!(err_tier, CatalogError::MutatingBlocked(_)));
+
+        // 3. Invalid dry_run type supplied by caller is caught before bridge injects dry_run bool
+        let err_bad_dry = cat
+            .call_tool(
+                "sys2rust/strict_mut",
+                &json!({ "target": "Spooler", "dry_run": "yes" }),
+                ToolExecMode::DryRunPreview,
+            )
+            .expect_err("caller-supplied invalid dry_run type must reject before injection");
+        assert!(matches!(err_bad_dry, CatalogError::InvalidArguments(..)));
+
+        // 4. !supports_dry_run_arg with additionalProperties: false:
+        //    - invalid args fail with InvalidArguments (even though preview wouldn't spawn)
+        //    - valid args (even with confirm_destructive stripped) synthesize preview without dry_run false rejection
+        let err_no_dry_invalid = cat
+            .call_tool("sys2rust/no_dry_run_mut", &json!({}), ToolExecMode::DryRunPreview)
+            .expect_err("missing required on !supports_dry_run_arg must reject");
+        assert!(matches!(err_no_dry_invalid, CatalogError::InvalidArguments(..)));
+
+        let ok_no_dry = cat
+            .call_tool(
+                "sys2rust/no_dry_run_mut",
+                &json!({ "target": "Spooler", "confirm_destructive": true }),
+                ToolExecMode::DryRunPreview,
+            )
+            .expect("valid !supports_dry_run_arg preview must succeed without additionalProperties false positive");
+        assert!(ok_no_dry.simulated);
+        assert_eq!(ok_no_dry.payload["dry_run"], json!(true));
+        assert!(
+            ok_no_dry.payload["planned_arguments"]
+                .get("confirm_destructive")
+                .is_none()
+        );
+
+        // 5. MetadataOnly skips strict schema validation
+        let meta_suites = vec![DiscoveredSuite {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            version: "0.1.0".to_string(),
+            description: "MetadataOnly suite".to_string(),
+            availability: SuiteAvailability::MetadataOnly,
+            launch: None,
+            supports_allow_mutating_flag: true,
+            supports_offline_flag: true,
+            readonly_count: 0,
+            mutating_count: 0,
+        }];
+        let meta_tools = vec![IndexedTool {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            tool_name: "no_dry_run_mut".to_string(),
+            qualified_id: "sys2rust/no_dry_run_mut".to_string(),
+            description: "MetadataOnly mutating tool".to_string(),
+            read_only: false,
+            destructive: true,
+            supports_dry_run_arg: false,
+            input_schema: json!({
+                "type": "object",
+                "properties": { "target": { "type": "string" } },
+                "required": ["target"]
+            }),
+            keywords: Vec::new(),
+            target_metadata: GuapToolTargetMetadata::default(),
+        }];
+        let meta_cat = SuiteCatalog::finalize_indexes(meta_suites, meta_tools, CatalogConfig::default());
+        let meta_preview = meta_cat
+            .call_tool("sys2rust/no_dry_run_mut", &json!({}), ToolExecMode::DryRunPreview)
+            .expect("MetadataOnly skips schema validation");
+        assert!(meta_preview.simulated);
+    }
+
+    #[test]
+    fn rollback_tool_enforces_tier_restorable_flag_and_offline_contracts() {
+        let cat = SuiteCatalog::discover(CatalogConfig::offline());
+        let restorable_snap = guap_mcp::RollbackSnapshot::new(
+            "service_set_start_mode",
+            "Fax",
+            json!({ "start_type": "Manual" }),
+            "Restore Fax to Manual",
+            true,
+        );
+        let non_restorable_snap = guap_mcp::RollbackSnapshot::non_restorable(
+            "sockets.close-tcp",
+            "127.0.0.1:8080",
+            json!({ "pid": 4242 }),
+            "Irreversible socket close",
+        );
+
+        // 1. ReadOnly mode always blocked (-32003 precedence even for non-restorable snapshot)
+        let ro_err = cat
+            .rollback_tool("sys2rust", &non_restorable_snap, ToolExecMode::ReadOnly)
+            .expect_err("ReadOnly must block rollback_tool");
+        assert!(matches!(ro_err, CatalogError::MutatingBlocked(_)));
+
+        // 2. Non-restorable snapshot rejected with InvalidArguments
+        let non_rest_err = cat
+            .rollback_tool("net2rust", &non_restorable_snap, ToolExecMode::DryRunPreview)
+            .expect_err("non-restorable snapshot must fail");
+        assert!(matches!(non_rest_err, CatalogError::InvalidArguments(..)));
+
+        // 3. Offline DryRunPreview and ApprovedMutating produce deterministic payloads
+        let preview = cat
+            .rollback_tool("sys2rust", &restorable_snap, ToolExecMode::DryRunPreview)
+            .expect("offline dry-run rollback succeeds");
+        assert!(preview.simulated);
+        assert_eq!(preview.exec_mode, "dry_run_preview");
+        assert_eq!(preview.payload["dry_run"], json!(true));
+        assert_eq!(preview.payload["would_rollback"], json!(true));
+        assert_eq!(preview.payload["rolled_back"], json!(false));
+
+        let applied = cat
+            .rollback_tool("sys2rust", &restorable_snap, ToolExecMode::ApprovedMutating)
+            .expect("offline approved rollback succeeds");
+        assert!(applied.simulated);
+        assert_eq!(applied.exec_mode, "approved_mutating");
+        assert_eq!(applied.payload["dry_run"], json!(false));
+        assert_eq!(applied.payload["applied"], json!(true));
+        assert_eq!(applied.payload["rolled_back"], json!(true));
+
+        // 4. Live stdio JSON-RPC "guap/rollback" extracts structuredContent and passes --dry-run-only / --allow-mutating
+        if let Some(py) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
+            .or_else(|| find_on_path("python3"))
+            .or_else(|| find_on_path("python"))
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let script = tmp.path().join("mock_rollback_mcp.py");
+            fs::write(
+                &script,
+                r#"import json, sys
+flags = sys.argv[1:]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("id") == 2:
+        method = req.get("method")
+        params = req.get("params", {})
+        dry_run = params.get("dry_run", False)
+        snap = params.get("snapshot", {})
+        if method == "guap/rollback":
+            payload = {
+                "dry_run": dry_run,
+                "rolled_back": not dry_run,
+                "snapshot_id": snap.get("snapshot_id"),
+                "flags": flags,
+                "confirm_destructive": params.get("confirm_destructive", False),
+            }
+            resp = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [{"type": "text", "text": "not-json-text-fallback"}],
+                    "structuredContent": payload,
+                    "isError": False,
+                },
+            }
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+"#,
+            )
+            .unwrap();
+            let suites = vec![DiscoveredSuite {
+                suite_id: "sys2rust".to_string(),
+                portal: "sys2rust".to_string(),
+                domain: "system".to_string(),
+                version: "0.1.0".to_string(),
+                description: "Mock rollback stdio suite".to_string(),
+                availability: SuiteAvailability::Ready,
+                launch: Some(McpLaunchSpec {
+                    program: py,
+                    prefix_args: vec![script.display().to_string()],
+                }),
+                supports_allow_mutating_flag: true,
+                supports_offline_flag: false,
+                readonly_count: 0,
+                mutating_count: 0,
+            }];
+            let live_cat = SuiteCatalog::finalize_indexes(suites, Vec::new(), CatalogConfig::default());
+
+            let live_dry = live_cat
+                .rollback_tool("sys2rust", &restorable_snap, ToolExecMode::DryRunPreview)
+                .expect("live dry-run guap/rollback succeeds");
+            assert!(!live_dry.simulated);
+            assert_eq!(live_dry.payload["dry_run"], json!(true));
+            assert_eq!(live_dry.payload["rolled_back"], json!(false));
+            assert_eq!(live_dry.payload["confirm_destructive"], json!(false));
+            assert_eq!(live_dry.payload["flags"], json!(["--dry-run-only"]));
+
+            let live_mut = live_cat
+                .rollback_tool("sys2rust", &restorable_snap, ToolExecMode::ApprovedMutating)
+                .expect("live mutating guap/rollback succeeds");
+            assert!(!live_mut.simulated);
+            assert_eq!(live_mut.payload["dry_run"], json!(false));
+            assert_eq!(live_mut.payload["rolled_back"], json!(true));
+            assert_eq!(live_mut.payload["confirm_destructive"], json!(true));
+            assert_eq!(live_mut.payload["flags"], json!(["--allow-mutating"]));
+        }
     }
 }
