@@ -1,6 +1,9 @@
 # GUAP — Generalized Utility & Administration Platform
 
-**`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`326` MCP tools)** behind **6 deterministic IT triage runbooks**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
+> [!WARNING]
+> **Status: Active Development — Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
+
+**`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`326` MCP tools: `249` read-only + `77` mutating)** behind **6 deterministic IT triage runbooks**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
 
 ---
 
@@ -20,10 +23,21 @@
 
 ## Safety & Privacy Invariants
 
-1. **Strictly Single-Machine & Loopback-Only:** Zero inbound network daemon, zero cloud SaaS dependency, and `guap-llm` physically refuses non-loopback endpoints so endpoint telemetry never leaves the machine.
-2. **Tiered Autonomy (Human Approval Cards):** All 249 read-only tools execute freely; mutating fixes (77 tools) run a non-destructive `dry_run` preview first and create a `pending` SQLite **Approval Card** that cannot execute without explicit human operator approval (`guap approvals approve <card_id>`).
+1. **Strictly Single-Machine & Loopback-Only:** Zero inbound network daemon, zero cloud SaaS dependency, and `guap-llm` physically refuses non-loopback endpoints (`127.0.0.1` / `localhost` / `::1`) so endpoint telemetry never leaves the machine.
+2. **Tiered Autonomy (Human Approval Cards):** All `249` read-only tools execute freely; mutating fixes (`77` tools) run a non-destructive `dry_run` preview first and create a `pending` SQLite **Approval Card** that cannot execute without explicit human operator approval (`guap approvals approve <card_id>`).
 3. **Cryptographic Custody:** Every runbook report and approved remediation emits a dual SHA-256 + SHA-512 Merkle `CustodyManifest`.
 4. **Clean-Room Rust:** `#![forbid(unsafe_code)]` across all crates (with Win32 FFI isolated inside `guap-gui-win32`), zero credential extraction, and zero cross-process injection or API hooking.
+5. **Non-Destructive Live-Boot-USB Forensics (`usb-forensics`, Planned):** When running under the planned `usb-forensics` profile, GUAP enforces `PolicyMode::ReadOnlyOnly` (immediate JSON-RPC `-32003` refusal on writes), requires read-only `ro,noexec,nosuid,nodev` evidence mounts, and isolates custody outputs to `--custody-dir`.
+
+---
+
+## Roadmap: Dual-Mode (`live-host` + `usb-forensics`)
+
+> See [ROADMAP.md](ROADMAP.md) for the full Dual-Mode architecture, 10-suite capability matrix, `metadata.json` schema extension, and planned CLI specifications.
+
+- **Phase 1 — Target-Mode Metadata & Capability Classification (Planned):** Add `target_mode` (`live-host` | `offline-artifact` | `dual`) schemas across all 10 suites, `available_in_profile()` filtering in `guap-catalog`, and `live-only` labeling in `guap-router`.
+- **Phase 2 — `usb-forensics` Policy Lock & Custody Chaining (Planned):** Hard-lock `PolicyMode::ReadOnlyOnly` (`-32003`), verify `ro,noexec,nosuid,nodev` evidence mounts, enforce write-separation between `--evidence-root` and `--custody-dir`, and wire `guap custody chain` / `verify`.
+- **Phase 3 — Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification (Planned):** Deliver `usb_offline_triage` (Runbook #7), `guap bundle create --profile usb-forensics`, `tiny-skia` profile/mount badges in `guap-iced`, and Tier-4 zero-write integrity checks in `guap-e2e`.
 
 ---
 
