@@ -88,7 +88,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         mcp_prefix_args: &[],
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
-        supports_offline_flag: true,
+        supports_offline_flag: false,
         expected_tools_hint: 40,
     },
     SuiteSpec {
@@ -3310,5 +3310,19 @@ for line in sys.stdin:
             assert_eq!(live_mut.payload["confirm_destructive"], json!(true));
             assert_eq!(live_mut.payload["flags"], json!(["--allow-mutating"]));
         }
+    }
+
+    #[test]
+    fn known_suites_offline_flag_parity_matches_binaries() {
+        let find = |id: &str| {
+            KNOWN_SUITES
+                .iter()
+                .find(|s| s.suite_id == id)
+                .unwrap_or_else(|| panic!("missing KNOWN_SUITES entry '{id}'"))
+        };
+        assert!(!find("winctl2rust").supports_offline_flag);
+        assert!(find("sys2rust").supports_offline_flag);
+        assert!(find("net2rust").supports_offline_flag);
+        assert!(find("fs2rust").supports_offline_flag);
     }
 }
