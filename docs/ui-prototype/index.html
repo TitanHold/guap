@@ -1,0 +1,870 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <title>GUAP — 5-Zone Safety-Interlocked Cockpit Prototype (Offline)</title>
+  <style>
+    :root {
+      --bg-canvas: #0F1216;
+      --bg-surface: #161B22;
+      --bg-elevated: #1F2630;
+      --border-subtle: #262C36;
+      --text-primary: #E6EDF3;
+      --text-muted: #8B949E;
+      --safety-readonly: #10B981;
+      --safety-dryrun: #F59E0B;
+      --safety-mutating: #EF4444;
+      --accent-focus: #388BFD;
+      --diff-add-bg: rgba(16, 185, 129, 0.14);
+      --diff-rem-bg: rgba(239, 68, 68, 0.14);
+      --diff-mod-bg: rgba(245, 158, 11, 0.14);
+      --font-sans: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, Inter, Ubuntu, sans-serif;
+      --font-mono: "Cascadia Mono", Consolas, "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+    }
+
+    html[data-theme="light"] {
+      --bg-canvas: #F8FAFC;
+      --bg-surface: #FFFFFF;
+      --bg-elevated: #F1F5F9;
+      --border-subtle: #CBD5E1;
+      --text-primary: #0F172A;
+      --text-muted: #475569;
+      --safety-readonly: #059669;
+      --safety-dryrun: #D97706;
+      --safety-mutating: #DC2626;
+      --accent-focus: #2563EB;
+      --diff-add-bg: rgba(5, 150, 105, 0.12);
+      --diff-rem-bg: rgba(220, 38, 38, 0.12);
+      --diff-mod-bg: rgba(217, 119, 6, 0.14);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; overflow: hidden; background: var(--bg-canvas); color: var(--text-primary); font-family: var(--font-sans); font-size: 12px; }
+
+    button, select, input { font: inherit; color: inherit; }
+    button { cursor: pointer; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 4px; padding: 3px 8px; }
+    button:hover { border-color: var(--accent-focus); }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent-focus); outline-offset: 1px; }
+    input, select { background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: 4px; padding: 3px 7px; }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .muted { color: var(--text-muted); }
+    .hidden { display: none !important; }
+
+    .app-shell { display: grid; grid-template-rows: 40px 1fr 28px; height: 100vh; width: 100vw; }
+
+    /* Zone 1: Global Safety Posture & Target Bar */
+    .zone1-bar {
+      display: flex; align-items: center; gap: 8px; padding: 0 10px;
+      background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle);
+      overflow-x: auto; white-space: nowrap;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px; font-weight: 700; font-size: 11px;
+      border: 1px solid transparent;
+    }
+    .pill-ro { background: rgba(16, 185, 129, 0.16); color: var(--safety-readonly); border-color: var(--safety-readonly); }
+    .pill-dry { background: rgba(245, 158, 11, 0.16); color: var(--safety-dryrun); border-color: var(--safety-dryrun); }
+    .pill-mut { background: rgba(239, 68, 68, 0.16); color: var(--safety-mutating); border-color: var(--safety-mutating); }
+    .pill-dev { background: rgba(245, 158, 11, 0.14); color: var(--safety-dryrun); border: 1px solid rgba(245, 158, 11, 0.45); font-size: 10px; padding: 2px 7px; border-radius: 999px; }
+    .spacer { flex: 1; }
+
+    /* Main Workspace Body */
+    .workspace-body { display: flex; min-height: 0; min-width: 0; }
+
+    /* Zone 2: 48px Rail + 230px Domain Tree */
+    .rail-48 {
+      width: 48px; flex-shrink: 0; background: var(--bg-surface);
+      border-right: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; align-items: center; padding: 8px 4px; gap: 6px;
+    }
+    .rail-btn {
+      width: 36px; height: 36px; padding: 0; display: grid; place-items: center;
+      font-size: 11px; font-weight: 700; position: relative;
+    }
+    .rail-btn.active { border-color: var(--accent-focus); background: rgba(56, 139, 253, 0.18); }
+    .rail-badge {
+      position: absolute; top: -3px; right: -3px; background: var(--safety-mutating);
+      color: #fff; font-size: 9px; padding: 0 4px; border-radius: 999px;
+    }
+
+    .zone2-tree {
+      width: 230px; flex-shrink: 0; background: var(--bg-surface);
+      border-right: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; min-height: 0;
+    }
+    .tree-header { padding: 8px 10px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); border-bottom: 1px solid var(--border-subtle); }
+    .tree-scroll { overflow-y: auto; padding: 6px; flex: 1; }
+    .tree-group { margin-bottom: 8px; }
+    .tree-group-title { font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); padding: 4px 6px; }
+    .tree-item {
+      width: 100%; text-align: left; display: flex; justify-content: space-between; align-items: center;
+      padding: 5px 8px; margin-bottom: 2px; background: transparent; border: 1px solid transparent; border-radius: 4px;
+    }
+    .tree-item:hover { background: var(--bg-elevated); }
+    .tree-item.active { background: rgba(56, 139, 253, 0.15); border-color: var(--accent-focus); }
+    .tag-ro { color: var(--safety-readonly); font-size: 10px; font-weight: 700; }
+    .tag-mut { color: var(--safety-mutating); font-size: 10px; font-weight: 700; }
+
+    /* Center Column: Zone 3 + Zone 4 + Zone 5 */
+    .center-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+
+    .zone3-ribbon {
+      background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle);
+      padding: 6px 10px; display: flex; flex-direction: column; gap: 5px;
+    }
+    .ribbon-row { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; }
+    .query-input { flex: 1; min-width: 160px; }
+    .cli-input { flex: 1; min-width: 160px; }
+    .chip { font-size: 11px; padding: 2px 7px; border-radius: 999px; }
+    .chip.active { border-color: var(--accent-focus); background: rgba(56, 139, 253, 0.16); }
+
+    .notice-banner {
+      padding: 5px 10px; font-size: 11px; border-bottom: 1px solid var(--border-subtle);
+      background: rgba(245, 158, 11, 0.12); color: var(--safety-dryrun); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .notice-banner.error { background: rgba(239, 68, 68, 0.14); color: var(--safety-mutating); }
+
+    /* Zone 4: Primary Canvas */
+    .zone4-canvas { flex: 1; min-height: 0; overflow: auto; background: var(--bg-canvas); padding: 8px 10px; }
+    .runbook-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+    .runbook-card {
+      background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 6px;
+      padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .runbook-card h3 { font-size: 13px; }
+    .runbook-meta { font-size: 11px; color: var(--text-muted); }
+
+    table.data-grid { width: 100%; border-collapse: collapse; font-size: 12px; }
+    table.data-grid th {
+      position: sticky; top: 0; z-index: 2; text-align: left; padding: 6px 8px;
+      background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle);
+      font-size: 11px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-muted);
+    }
+    table.data-grid td { padding: 5px 8px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+    table.data-grid tbody tr { cursor: pointer; }
+    table.data-grid tbody tr:hover { background: var(--bg-elevated); }
+    table.data-grid tbody tr.selected { outline: 1px solid var(--accent-focus); background: rgba(56, 139, 253, 0.14); }
+    table.data-grid tbody tr.diff-add { background: var(--diff-add-bg); }
+    table.data-grid tbody tr.diff-rem { background: var(--diff-rem-bg); }
+    table.data-grid tbody tr.diff-mod { background: var(--diff-mod-bg); }
+
+    /* Zone 5: Synchronized 4-Lens Inspector */
+    .zone5-inspector {
+      height: 225px; flex-shrink: 0; background: var(--bg-surface);
+      border-top: 1px solid var(--border-subtle); display: flex; flex-direction: column; min-height: 0;
+    }
+    .inspector-tabs { display: flex; align-items: center; gap: 4px; padding: 5px 10px; border-bottom: 1px solid var(--border-subtle); }
+    .tab-btn { font-size: 11px; padding: 3px 9px; background: transparent; border-color: transparent; }
+    .tab-btn.active { background: var(--bg-elevated); border-color: var(--accent-focus); }
+    .inspector-body { flex: 1; overflow: auto; padding: 8px 10px; }
+    pre.code-pane { font-family: var(--font-mono); font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+
+    /* Right Drawer: Local AI & Approval Cards */
+    .ai-drawer {
+      width: 340px; flex-shrink: 0; background: var(--bg-surface);
+      border-left: 1px solid var(--border-subtle); display: flex; flex-direction: column; min-height: 0;
+    }
+    .drawer-header { padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); display: flex; justify-content: space-between; align-items: center; }
+    .drawer-scroll { flex: 1; overflow-y: auto; padding: 8px 10px; display: flex; flex-direction: column; gap: 10px; }
+    .trace-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .trace-chip { font-family: var(--font-mono); font-size: 10px; padding: 2px 6px; border-radius: 4px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); }
+    .approval-card {
+      background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: 6px;
+      padding: 9px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .approval-card.critical { border-color: var(--safety-mutating); }
+    .approval-card.refused { border-color: var(--safety-mutating); background: rgba(239, 68, 68, 0.08); }
+    .card-badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; display: inline-block; }
+
+    /* Footer */
+    .zone-footer {
+      display: flex; align-items: center; gap: 10px; padding: 0 10px;
+      background: var(--bg-surface); border-top: 1px solid var(--border-subtle);
+      font-size: 11px; color: var(--text-muted);
+    }
+
+    /* Command Palette Modal & Context Menu */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); z-index: 50;
+      display: flex; justify-content: center; align-items: flex-start; padding-top: 64px;
+    }
+    .palette-box {
+      width: 560px; max-width: 92vw; background: var(--bg-elevated);
+      border: 1px solid var(--accent-focus); border-radius: 8px; padding: 10px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .palette-list { max-height: 280px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+    .context-menu {
+      position: fixed; z-index: 60; min-width: 260px; background: var(--bg-elevated);
+      border: 1px solid var(--accent-focus); border-radius: 6px; padding: 4px;
+      display: flex; flex-direction: column; gap: 2px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .context-menu button { text-align: left; background: transparent; border: none; padding: 5px 8px; }
+    .context-menu button:hover { background: rgba(56, 139, 253, 0.18); }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Zone 1: Global Safety Posture & Target Bar -->
+    <header class="zone1-bar">
+      <span class="pill-dev" title="Software under active development — not ready for public use">ACTIVE DEV • NOT FOR PUBLIC USE</span>
+      <select id="shellModeSelect" aria-label="Shell Mode">
+        <option value="flagship">Mode: Flagship guap</option>
+        <option value="standalone">Mode: Standalone *2rust</option>
+      </select>
+      <button type="button" id="policyPillBtn" class="pill pill-ro" title="Click to cycle policy posture">● READ-ONLY (-32003 Gate)</button>
+      <button type="button" id="privBtn" title="Toggle Admin vs Standard User">Admin • SeDebugPrivilege</button>
+      <button type="button" id="lockerBtn" title="Toggle Forensic Case Locker (INC-204)">Forensic Locker: OFF</button>
+      <select id="targetSelect" aria-label="Target Source">
+        <option value="live-host">Target: Local Host</option>
+        <option value="usb-forensics">Target: USB Forensics (/mnt/evidence/INC-204)</option>
+        <option value="offline-artifact">Target: Offline Artifact (.evtx/.pst)</option>
+      </select>
+      <span class="spacer"></span>
+      <button type="button" id="paletteBtn">Command Palette (Ctrl+K)</button>
+      <button type="button" id="themeBtn">Light Theme</button>
+      <button type="button" id="drawerToggleBtn">AI &amp; Approvals (Ctrl+Shift+A)</button>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace-body">
+      <!-- Zone 2: 48px Federated Rail (Flagship only) -->
+      <nav class="rail-48" id="flagshipRail" aria-label="GUAP Federated Rail">
+        <button type="button" class="rail-btn active" data-view="runbooks" title="Runbooks (6)">RB</button>
+        <button type="button" class="rail-btn" data-view="net2rust" title="Suites (10 / 326 Tools)">ST</button>
+        <button type="button" class="rail-btn" id="railApprovalsBtn" title="Pending Approvals">AP<span class="rail-badge" id="approvalCountBadge">2</span></button>
+        <button type="button" class="rail-btn" data-view="robocopy2rust" title="Scheduled Job Profiles">JB</button>
+      </nav>
+
+      <!-- Zone 2: Domain Tree -->
+      <aside class="zone2-tree">
+        <div class="tree-header" id="treeTitle">GUAP Federated Suites</div>
+        <div class="tree-scroll" id="domainTree"></div>
+      </aside>
+
+      <!-- Center Workspace -->
+      <main class="center-col">
+        <!-- Zone 3: GuapQuery & Live CLI Ribbon -->
+        <section class="zone3-ribbon">
+          <div class="ribbon-row">
+            <span class="muted mono">GuapQuery</span>
+            <input type="text" id="queryInput" class="query-input mono" placeholder='e.g. state == "LISTEN" || risk == "HIGH" (Ctrl+F)'>
+            <span class="mono muted" id="rowCountBadge">0 / 0 rows</span>
+            <button type="button" class="chip active" id="chipAll">All</button>
+            <button type="button" class="chip" id="chipRisk">Warnings / High Risk</button>
+            <button type="button" class="chip" id="chipDiff">Diff Changes</button>
+            <button type="button" id="pinBaselineBtn">Pin Baseline (Ctrl+B)</button>
+            <button type="button" id="refreshBtn">Simulate Drift (F5)</button>
+            <button type="button" id="toggleCliBtn">CLI (Ctrl+L)</button>
+          </div>
+          <div class="ribbon-row" id="liveCliRow">
+            <span class="muted mono">Live CLI</span>
+            <input type="text" id="cliInput" class="cli-input mono" value="guap runbook list">
+            <button type="button" id="applyCliBtn">Hydrate GUI</button>
+          </div>
+        </section>
+
+        <div id="fallbackBanner" class="notice-banner hidden">
+          <span id="fallbackText"></span>
+          <button type="button" id="fallbackActionBtn">Switch to Offline Fallback</button>
+        </div>
+
+        <!-- Zone 4: Primary Canvas -->
+        <section class="zone4-canvas" id="zone4Canvas"></section>
+
+        <!-- Zone 5: 4-Lens Inspector -->
+        <section class="zone5-inspector">
+          <div class="inspector-tabs">
+            <button type="button" class="tab-btn active" data-tab="json">1. Structured JSON</button>
+            <button type="button" class="tab-btn" data-tab="hex">2. Hex / Stream</button>
+            <button type="button" class="tab-btn" data-tab="diff">3. Validation &amp; Diff</button>
+            <button type="button" class="tab-btn" data-tab="export">4. 7-Format Export &amp; Custody</button>
+            <span class="spacer"></span>
+            <span class="mono muted" id="selectedEntityLabel">No row selected</span>
+          </div>
+          <div class="inspector-body" id="inspectorBody"></div>
+        </section>
+      </main>
+
+      <!-- Right Drawer: Local AI & SQLite Approval Cards -->
+      <aside class="ai-drawer" id="aiDrawer">
+        <div class="drawer-header">
+          <strong>Local AI &amp; Approvals</strong>
+          <span class="mono muted" style="font-size:10px;">127.0.0.1:8080</span>
+        </div>
+        <div class="drawer-scroll">
+          <div>
+            <div class="muted" style="font-size:10px; margin-bottom:4px;">6-META-TOOL TRACE CHIPS (~800 TOKENS)</div>
+            <div class="trace-chips" id="traceChips"></div>
+          </div>
+          <div id="aiDigestBox" style="background:var(--bg-canvas); border:1px solid var(--border-subtle); border-radius:6px; padding:8px; font-size:11px;">
+            <strong>Runbook Digest:</strong> Ready. Click <em>Diagnose with Local AI</em> on any runbook or click a trace chip to load read-only telemetry into Zone 4.
+          </div>
+          <div class="muted" style="font-size:10px;">STAGED SQLITE APPROVAL CARDS</div>
+          <div id="approvalCardsContainer" style="display:flex; flex-direction:column; gap:8px;"></div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Custody & Air-Gap Footer -->
+    <footer class="zone-footer">
+      <span style="color:var(--safety-readonly); font-weight:700;">🔒 Air-Gapped Loopback (127.0.0.1 / ::1)</span>
+      <span>|</span>
+      <span id="footerCase" class="mono">Case: None</span>
+      <span>|</span>
+      <span id="footerStatus" class="mono">Status: Active Development Prototype</span>
+      <span class="spacer"></span>
+      <span class="mono">Merkle SHA-256/512: <span id="footerMerkle">e3b0c442…98fc1c14</span> ✓</span>
+    </footer>
+  </div>
+
+  <!-- Ctrl+K Command Palette -->
+  <div class="modal-backdrop hidden" id="paletteModal">
+    <div class="palette-box">
+      <div style="display:flex; align-items:center; justify-content:space-between;">
+        <strong>Command Palette (Ctrl+K) — 326 Tools &amp; 6 Runbooks</strong>
+        <button type="button" id="closePaletteBtn">Esc</button>
+      </div>
+      <input type="text" id="paletteSearchInput" placeholder="Filter by suite, tool, or runbook...">
+      <div class="palette-list" id="paletteList"></div>
+    </div>
+  </div>
+
+  <!-- Right-Click Cross-Suite Pivot Context Menu -->
+  <div class="context-menu hidden" id="pivotMenu"></div>
+
+  <script>
+    const RUNBOOKS = [
+      { id: "health_and_security_posture", title: "Health & Security Posture", suites: "sys2rust + forensics2rust + fs2rust", time: "142 ms", digest: "2 unsigned drivers flagged; 1 SMART wear threshold warning." },
+      { id: "slowdown_and_startup_triage", title: "Slowdown & Startup Triage", suites: "sys2rust", time: "118 ms", digest: "3 elevated startup ShellEx handlers; 1 high-I/O process." },
+      { id: "crash_and_event_postmortem", title: "Crash & Event Postmortem", suites: "forensics2rust", time: "164 ms", digest: "1 MDMP kernel dump (0x9F); 4 critical Event ID 41 entries." },
+      { id: "storage_and_backup_audit", title: "Storage & Backup Audit", suites: "fs2rust + robocopy2rust", time: "131 ms", digest: "1 suspicious NTFS ADS (:payload.bin); 14 mirror drift files." },
+      { id: "network_and_lan_triage", title: "Network & LAN Triage", suites: "net2rust", time: "94 ms", digest: "Suspicious outbound listener agent_updater.exe on 0.0.0.0:4444." },
+      { id: "mail_browser_device_rescue", title: "Mail, Browser & Device Rescue", suites: "mail2rust + chrome2rust + android2rust", time: "176 ms", digest: "1 PST header warning; 1 formula-prefixed subject flagged." }
+    ];
+
+    const DATASETS = {
+      net2rust: {
+        label: "net2rust (55 Tools / 68 MCP)",
+        modeLabel: "Dual",
+        requiresAdmin: true,
+        cli: 'net2rust sock tcp --filter "pid > 4"',
+        columns: ["PID", "Process", "Local Addr", "State", "Risk", "Path"],
+        rows: [
+          { id: 1, cells: [1044, "svchost.exe", "0.0.0.0:135", "LISTEN", "Low", "C:\\Windows\\System32\\svchost.exe"], hex: [0x4d,0x5a,0x90,0x00,0x03,0x00,0x00,0x00] },
+          { id: 2, cells: [3120, "llama-server.exe", "127.0.0.1:8080", "LISTEN", "Low", "C:\\guap\\bin\\llama-server.exe"], hex: [0x4d,0x5a,0x50,0x45,0x00,0x00,0x64,0x86] },
+          { id: 3, cells: [4812, "agent_updater.exe", "0.0.0.0:4444", "LISTEN", "HIGH", "C:\\Users\\Public\\agent_updater.exe"], hex: [0x4d,0x5a,0x45,0x56,0x49,0x4c,0x21,0x00] }
+        ]
+      },
+      forensics2rust: {
+        label: "forensics2rust (45 RO / 0 Mut)",
+        modeLabel: "Dual (Locked RO)",
+        lockedReadOnly: true,
+        cli: "forensics2rust evtx dump Security.evtx --limit 50",
+        columns: ["EventID", "Channel", "Level", "Computer", "Detail"],
+        rows: [
+          { id: 1, cells: [4688, "Security", "Info", "WS-04", "Process Create: agent_updater.exe (PID 4812)"], hex: [0x45,0x6c,0x66,0x46,0x69,0x6c,0x65,0x00] },
+          { id: 2, cells: [7045, "System", "Warn", "WS-04", "Service Installed: TempUpdaterSvc"], hex: [0x72,0x65,0x67,0x66,0x01,0x00,0x00,0x00] }
+        ]
+      },
+      sys2rust: {
+        label: "sys2rust (48 Tools / 70 MCP)",
+        modeLabel: "Dual",
+        requiresAdmin: true,
+        cli: "sys2rust proc list --include-pe",
+        columns: ["PID", "Process", "Signed", "CPU%", "Path"],
+        rows: [
+          { id: 1, cells: [1044, "svchost.exe", "Microsoft", "0.4", "C:\\Windows\\System32\\svchost.exe"], hex: [0x4d,0x5a,0x90,0x00,0x03,0x00,0x00,0x00] },
+          { id: 2, cells: [4812, "agent_updater.exe", "Unsigned", "12.8", "C:\\Users\\Public\\agent_updater.exe"], hex: [0x4d,0x5a,0x00,0x00,0x42,0x53,0x4a,0x42] }
+        ],
+        driftRows: [
+          { id: 1, cells: [1044, "svchost.exe", "Microsoft", "0.4", "C:\\Windows\\System32\\svchost.exe"], diff: "unchanged", hex: [0x4d,0x5a,0x90,0x00,0x03,0x00,0x00,0x00] },
+          { id: 2, cells: [4812, "agent_updater.exe", "Unsigned", "41.2", "C:\\Users\\Public\\agent_updater.exe"], diff: "modified", hex: [0x4d,0x5a,0x00,0x00,0x42,0x53,0x4a,0x42] },
+          { id: 3, cells: [9016, "payload_helper.exe", "Unsigned", "6.1", "C:\\Temp\\payload_helper.exe"], diff: "added", hex: [0x4d,0x5a,0xde,0xad,0xbe,0xef,0x00,0x01] }
+        ]
+      },
+      fs2rust: {
+        label: "fs2rust (24 Tools / 32 MCP)",
+        modeLabel: "Dual",
+        requiresAdmin: true,
+        cli: "fs2rust ads scan C:\\Temp --usnjrnl",
+        columns: ["Path", "Stream", "Size", "Risk", "SHA-256"],
+        rows: [
+          { id: 1, cells: ["C:\\Temp\\notes.txt", ":Zone.Identifier", "128 B", "Low", "9f86d081..."], hex: [0x5b,0x5a,0x6f,0x6e,0x65,0x54,0x72,0x61] },
+          { id: 2, cells: ["C:\\Temp\\report.pdf", ":payload.bin", "24.5 KB", "HIGH", "4e074085..."], hex: [0x4d,0x5a,0x90,0x00,0xff,0xfe,0x00,0x00] }
+        ]
+      },
+      mail2rust: {
+        label: "mail2rust (15 Tools / CWE-1236 Demo)",
+        modeLabel: "Dual",
+        cli: 'mail2rust pst inspect "D:\\Case\\archive.pst" --cluster-threads',
+        columns: ["MsgID", "Sender", "Subject", "Attachment", "Custody"],
+        rows: [
+          { id: 1, cells: ["<m-101>", "ops@example.local", "=CMD|' /C calc'!A0", "invoice.zip", "Verified"], hex: [0x21,0x42,0x44,0x4e,0x00,0x01,0x02,0x03] },
+          { id: 2, cells: ["<m-102>", "audit@example.local", "Q4 Retention Summary", "none", "Verified"], hex: [0x21,0x42,0x44,0x4e,0x00,0x01,0x04,0x05] }
+        ]
+      },
+      robocopy2rust: {
+        label: "robocopy2rust (9 Tools / Quoting Demo)",
+        modeLabel: "Live-Host",
+        cli: 'robocopy "C:\\Data Src\\\\" "D:\\Backup Dst\\\\" /MIR /L /R:3 /W:2',
+        columns: ["Switch", "Status", "Diagnostic", "Preview"],
+        rows: [
+          { id: 1, cells: ['"C:\\Data Src\\\\"', "SAFE", "Trailing backslash escaped for CommandLineToArgvW", "01_src"], hex: [0x22,0x43,0x3a,0x5c] },
+          { id: 2, cells: ["/MIR + /L", "DRY-RUN", "DESTRUCTIVE_OP simulated cleanly via /L", "14 *EXTRA Files"], hex: [0x2f,0x4d,0x49,0x52] }
+        ]
+      },
+      android2rust: {
+        label: "android2rust (13 Tools / Partition Guard)",
+        modeLabel: "Dual",
+        cli: "android2rust fastboot flash bootloader bootloader.img",
+        columns: ["Transport", "Partition", "Rule", "Risk", "Target"],
+        rows: [
+          { id: 1, cells: ["Fastboot", "bootloader", "CRITICAL_PARTITION_FLASH", "HIGH", "Type 'bootloader' to unlock"], hex: [0x41,0x42,0x58,0x00,0x01,0x02,0x03,0x04] },
+          { id: 2, cells: ["Offline ABX", "packages.xml", "ABX\\0 Binary XML", "Low", "Read-only parsed"], hex: [0x41,0x42,0x58,0x00,0x3c,0x70,0x61,0x63] }
+        ]
+      }
+    };
+
+    const META_TOOLS = [
+      { name: "guap_host_summary", view: "sys2rust" },
+      { name: "guap_run_runbook", view: "runbooks" },
+      { name: "guap_find_tools", view: "net2rust" },
+      { name: "guap_call_readonly", view: "forensics2rust" },
+      { name: "guap_stage_fix", view: "fs2rust" },
+      { name: "guap_manage_schedule", view: "robocopy2rust" }
+    ];
+
+    const state = {
+      shellMode: "flagship",
+      policy: "readonly", // readonly | dryrun | mutating
+      isAdmin: true,
+      forensicLock: false,
+      target: "live-host",
+      dark: true,
+      activeView: "runbooks",
+      query: "",
+      riskFilter: false,
+      diffOnly: false,
+      pinnedBaseline: false,
+      drifted: false,
+      selectedRowIdx: 0,
+      inspectorTab: "json",
+      cliOpen: true,
+      drawerOpen: true,
+      cards: [
+        {
+          id: "card-ads",
+          suite: "fs2rust",
+          tool: "alternate_stream_delete",
+          cli: 'fs2rust ads delete "C:\\Temp\\report.pdf:payload.bin"',
+          diff: "Remove suspicious :payload.bin ADS (24.5 KB) with CustodyManifest backup",
+          reversible: true,
+          requiredToken: null,
+          status: "pending"
+        },
+        {
+          id: "card-flash",
+          suite: "android2rust",
+          tool: "fastboot_flash_partition",
+          cli: "android2rust fastboot flash bootloader bootloader.img",
+          diff: "CRITICAL_PARTITION_FLASH: Overwrite bootloader partition (IRREVERSIBLE)",
+          reversible: false,
+          requiredToken: "bootloader",
+          status: "pending"
+        }
+      ]
+    };
+
+    function effectivePolicy() {
+      if (state.forensicLock || state.target === "usb-forensics" || DATASETS[state.activeView]?.lockedReadOnly) {
+        return "readonly";
+      }
+      return state.policy;
+    }
+
+    function renderAll() {
+      renderTopBar();
+      renderTree();
+      renderCenter();
+      renderInspector();
+      renderDrawer();
+      renderFooter();
+    }
+
+    function renderTopBar() {
+      const eff = effectivePolicy();
+      const pill = document.getElementById("policyPillBtn");
+      pill.className = "pill " + (eff === "readonly" ? "pill-ro" : eff === "dryrun" ? "pill-dry" : "pill-mut");
+      pill.textContent = eff === "readonly" ? "● READ-ONLY (-32003 Gate)" : eff === "dryrun" ? "◐ DRY-RUN ONLY" : "▲ MUTATING ARMED";
+
+      document.getElementById("privBtn").textContent = state.isAdmin ? "Admin • SeDebugPrivilege" : "Standard User (Limited)";
+      document.getElementById("lockerBtn").textContent = state.forensicLock ? "Locker: INC-204 (RO LOCKED)" : "Forensic Locker: OFF";
+      document.getElementById("themeBtn").textContent = state.dark ? "Light Theme" : "Dark Theme";
+
+      const isFlagship = state.shellMode === "flagship";
+      document.getElementById("flagshipRail").classList.toggle("hidden", !isFlagship);
+      document.getElementById("drawerToggleBtn").classList.toggle("hidden", !isFlagship);
+      document.getElementById("aiDrawer").classList.toggle("hidden", !isFlagship || !state.drawerOpen);
+
+      const pendingCount = state.cards.filter(c => c.status === "pending" || c.status === "refused").length;
+      document.getElementById("approvalCountBadge").textContent = String(pendingCount);
+    }
+
+    function renderTree() {
+      const el = document.getElementById("domainTree");
+      const items = [
+        { id: "runbooks", label: "6 Core Runbooks (<200ms)", mut: false },
+        { id: "net2rust", label: "net2rust (55 RO / 13 Mut)", mut: true },
+        { id: "forensics2rust", label: "forensics2rust (45 RO)", mut: false },
+        { id: "sys2rust", label: "sys2rust (48 RO / 22 Mut)", mut: true },
+        { id: "fs2rust", label: "fs2rust (24 RO / 8 Mut)", mut: true },
+        { id: "mail2rust", label: "mail2rust (15 Tools)", mut: true },
+        { id: "robocopy2rust", label: "robocopy2rust (9 Tools)", mut: true },
+        { id: "android2rust", label: "android2rust (13 Tools)", mut: true }
+      ];
+      el.innerHTML = `<div class="tree-group"><div class="tree-group-title">Workbenches</div>` + items.map(it =>
+        `<button type="button" class="tree-item ${state.activeView === it.id ? "active" : ""}" data-view="${it.id}">
+          <span>${it.label}</span>
+          <span class="${it.mut ? "tag-mut" : "tag-ro"}">${it.mut ? "[MUT]" : "[RO]"}</span>
+        </button>`
+      ).join("") + `</div>`;
+      el.querySelectorAll("[data-view]").forEach(btn => btn.addEventListener("click", () => selectView(btn.dataset.view)));
+    }
+
+    function selectView(viewId) {
+      state.activeView = viewId;
+      state.selectedRowIdx = 0;
+      state.drifted = false;
+      if (DATASETS[viewId]) {
+        document.getElementById("cliInput").value = DATASETS[viewId].cli;
+      } else {
+        document.getElementById("cliInput").value = "guap runbook list";
+      }
+      renderAll();
+    }
+
+    function getFilteredRows() {
+      const ds = DATASETS[state.activeView];
+      if (!ds) return [];
+      const rows = (state.drifted && ds.driftRows) ? ds.driftRows : ds.rows;
+      return rows.filter(r => {
+        const text = r.cells.join(" ").toLowerCase();
+        if (state.query && !text.includes(state.query.toLowerCase())) return false;
+        if (state.riskFilter && !text.includes("high") && !text.includes("critical") && !text.includes("=cmd")) return false;
+        if (state.diffOnly && (!r.diff || r.diff === "unchanged")) return false;
+        return true;
+      });
+    }
+
+    function renderCenter() {
+      document.getElementById("liveCliRow").classList.toggle("hidden", !state.cliOpen);
+      const canvas = document.getElementById("zone4Canvas");
+      const ds = DATASETS[state.activeView];
+
+      const banner = document.getElementById("fallbackBanner");
+      const bannerText = document.getElementById("fallbackText");
+      if (!state.isAdmin && ds && ds.requiresAdmin) {
+        banner.classList.remove("hidden", "error");
+        bannerText.textContent = `Standard User Mode: ${state.activeView} live kernel probes require elevation. Use offline artifact/fixture fallback or elevate.`;
+      } else {
+        banner.classList.add("hidden");
+      }
+
+      if (!ds) {
+        document.getElementById("rowCountBadge").textContent = "6 runbooks";
+        canvas.innerHTML = `<div class="runbook-grid">` + RUNBOOKS.map(rb =>
+          `<article class="runbook-card">
+            <h3>${rb.title}</h3>
+            <div class="runbook-meta mono">${rb.suites} • ${rb.time}</div>
+            <p>${rb.digest}</p>
+            <div style="display:flex; gap:6px;">
+              <button type="button" data-runbook="${rb.id}">Run (&lt;200ms)</button>
+              <button type="button" data-diagnose="${rb.id}">Diagnose with Local AI</button>
+            </div>
+          </article>`
+        ).join("") + `</div>`;
+        canvas.querySelectorAll("[data-runbook]").forEach(b => b.addEventListener("click", () => {
+          document.getElementById("footerStatus").textContent = `Ran ${b.dataset.runbook} in 142 ms`;
+        }));
+        canvas.querySelectorAll("[data-diagnose]").forEach(b => b.addEventListener("click", () => {
+          state.shellMode = "flagship";
+          state.drawerOpen = true;
+          document.getElementById("shellModeSelect").value = "flagship";
+          const rb = RUNBOOKS.find(r => r.id === b.dataset.diagnose);
+          document.getElementById("aiDigestBox").innerHTML = `<strong>Local AI (${rb.title}):</strong> ${rb.digest} Click a trace chip above to inspect live evidence.`;
+          renderTopBar();
+        }));
+        return;
+      }
+
+      const rows = getFilteredRows();
+      document.getElementById("rowCountBadge").textContent = `${rows.length} / ${ds.rows.length} rows`;
+
+      const headerHtml = `<tr><th>Diff</th>${ds.columns.map(c => `<th>${escapeHtml(c)}</th>`).join("")}<th>Pivot</th></tr>`;
+      const rowsHtml = rows.map((r, idx) => {
+        const diffCls = r.diff === "added" ? "diff-add" : r.diff === "modified" ? "diff-mod" : r.diff === "removed" ? "diff-rem" : "";
+        const diffTag = r.diff === "added" ? "+ADD" : r.diff === "modified" ? "~MOD" : r.diff === "removed" ? "-REM" : "";
+        const selCls = idx === state.selectedRowIdx ? "selected" : "";
+        return `<tr class="${diffCls} ${selCls}" data-row-idx="${idx}">
+          <td class="mono">${diffTag}</td>
+          ${r.cells.map(c => `<td class="mono">${escapeHtml(String(c))}</td>`).join("")}
+          <td><button type="button" class="chip" data-pivot-idx="${idx}">Pivot ▾</button></td>
+        </tr>`;
+      }).join("");
+
+      canvas.innerHTML = `<table class="data-grid"><thead>${headerHtml}</thead><tbody>${rowsHtml}</tbody></table>`;
+      canvas.querySelectorAll("tbody tr").forEach(tr => {
+        tr.addEventListener("click", () => {
+          state.selectedRowIdx = Number(tr.dataset.rowIdx);
+          renderCenter();
+          renderInspector();
+        });
+        tr.addEventListener("contextmenu", e => {
+          e.preventDefault();
+          state.selectedRowIdx = Number(tr.dataset.rowIdx);
+          showPivotMenu(e.clientX, e.clientY);
+        });
+      });
+      canvas.querySelectorAll("[data-pivot-idx]").forEach(btn => btn.addEventListener("click", e => {
+        e.stopPropagation();
+        state.selectedRowIdx = Number(btn.dataset.pivotIdx);
+        const rect = btn.getBoundingClientRect();
+        showPivotMenu(rect.left - 180, rect.bottom + 4);
+      }));
+    }
+
+    function renderInspector() {
+      const ds = DATASETS[state.activeView];
+      const rows = getFilteredRows();
+      const row = rows[state.selectedRowIdx];
+      const body = document.getElementById("inspectorBody");
+      const label = document.getElementById("selectedEntityLabel");
+
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === state.inspectorTab));
+
+      if (!ds || !row) {
+        label.textContent = "Runbook Overview";
+        body.innerHTML = `<pre class="code-pane">Select any suite row to inspect Structured JSON, Raw Hex, TableTextCompare Diff, or CWE-1236 Neutralized Exports.</pre>`;
+        return;
+      }
+
+      label.textContent = `${state.activeView} • Row #${row.id}`;
+      if (state.inspectorTab === "json") {
+        const obj = {};
+        ds.columns.forEach((col, i) => { obj[col] = row.cells[i]; });
+        body.innerHTML = `<pre class="code-pane">${escapeHtml(JSON.stringify(obj, null, 2))}</pre>`;
+      } else if (state.inspectorTab === "hex") {
+        const bytes = row.hex || [0x00, 0x01, 0x02, 0x03];
+        const hex = bytes.map(b => b.toString(16).padStart(2, "0")).join(" ");
+        const ascii = bytes.map(b => (b >= 32 && b <= 126) ? String.fromCharCode(b) : ".").join("");
+        body.innerHTML = `<pre class="code-pane">00000000  ${hex.padEnd(24, " ")}  |${escapeHtml(ascii)}|</pre>`;
+      } else if (state.inspectorTab === "diff") {
+        const msg = state.pinnedBaseline
+          ? (state.drifted ? "TableTextCompare: 1 Modified (~41.2% CPU), 1 Added (PID 9016)" : "Baseline pinned. Press F5 (Simulate Drift) to compute row diffs.")
+          : "No baseline pinned. Click Pin Baseline (Ctrl+B) to capture snapshot.";
+        body.innerHTML = `<pre class="code-pane">${escapeHtml(msg)}</pre>`;
+      } else {
+        // CWE-1236 formula neutralization demo
+        const csvCells = row.cells.map(cell => {
+          const s = String(cell);
+          const safe = /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+          return `"${safe.replace(/"/g, '""')}"`;
+        });
+        body.innerHTML = `<pre class="code-pane">Formats: csv | tsv | json | jsonl | html (strict CSP) | html-vertical | markdown
+CWE-1236 Neutralized CSV Row Preview:
+${escapeHtml(ds.columns.join(","))}
+${escapeHtml(csvCells.join(","))}
+Dual Merkle SHA-256/512 CustodyManifest: Verified ✓</pre>`;
+      }
+    }
+
+    function renderDrawer() {
+      const chipsEl = document.getElementById("traceChips");
+      chipsEl.innerHTML = META_TOOLS.map(t => `<button type="button" class="trace-chip" data-chip-view="${t.view}">${t.name}</button>`).join("");
+      chipsEl.querySelectorAll("[data-chip-view]").forEach(b => b.addEventListener("click", () => selectView(b.dataset.chipView)));
+
+      const container = document.getElementById("approvalCardsContainer");
+      const eff = effectivePolicy();
+      container.innerHTML = state.cards.map(c => {
+        const badgeText = c.status === "pending" ? "PENDING"
+          : c.status === "refused" ? "-32003 SAFETY REFUSAL"
+          : c.status === "executed" ? "EXECUTED"
+          : "ROLLED BACK";
+        return `<div class="approval-card ${c.reversible ? "" : "critical"} ${c.status === "refused" ? "refused" : ""}">
+          <div style="display:flex; justify-content:space-between; align-items:center;">
+            <strong>${c.suite} :: ${c.tool}</strong>
+            <span class="card-badge mono">${badgeText}</span>
+          </div>
+          <div class="mono" style="font-size:10px; color:var(--text-muted);">${escapeHtml(c.cli)}</div>
+          <div style="font-size:11px;">${escapeHtml(c.diff)}</div>
+          ${c.requiredToken && c.status !== "executed" ? `<input type="text" data-token-input="${c.id}" placeholder="Type '${c.requiredToken}' to confirm">` : ""}
+          <div style="display:flex; gap:6px;">
+            <button type="button" data-approve-card="${c.id}">Approve (${eff.toUpperCase()})</button>
+            ${c.reversible && c.status === "executed" ? `<button type="button" data-undo-card="${c.id}">1-Click Undo via CustodyManifest</button>` : ""}
+          </div>
+        </div>`;
+      }).join("");
+
+      container.querySelectorAll("[data-approve-card]").forEach(btn => btn.addEventListener("click", () => {
+        const card = state.cards.find(x => x.id === btn.dataset.approveCard);
+        if (effectivePolicy() !== "mutating") {
+          card.status = "refused";
+          document.getElementById("footerStatus").textContent = "-32003 SAFETY REFUSAL: Read-Only / Dry-Run active";
+        } else if (card.requiredToken) {
+          const input = container.querySelector(`[data-token-input="${card.id}"]`);
+          if (!input || input.value.trim() !== card.requiredToken) {
+            document.getElementById("footerStatus").textContent = `Type '${card.requiredToken}' exactly to authorize irreversible flash`;
+            return;
+          }
+          card.status = "executed";
+          document.getElementById("footerStatus").textContent = `Executed ${card.tool}`;
+        } else {
+          card.status = "executed";
+          document.getElementById("footerStatus").textContent = `Executed ${card.tool} (Undo ready)`;
+        }
+        renderAll();
+      }));
+
+      container.querySelectorAll("[data-undo-card]").forEach(btn => btn.addEventListener("click", () => {
+        const card = state.cards.find(x => x.id === btn.dataset.undoCard);
+        card.status = "rolled_back";
+        document.getElementById("footerStatus").textContent = `Rolled back ${card.tool} via CustodyManifest`;
+        renderAll();
+      }));
+    }
+
+    function renderFooter() {
+      document.getElementById("footerCase").textContent = state.forensicLock ? "Case: INC-204 (RO Locked)" : (state.target === "usb-forensics" ? "Case: USB-INC-204 (RO)" : "Case: Live Session");
+    }
+
+    function showPivotMenu(x, y) {
+      const menu = document.getElementById("pivotMenu");
+      menu.innerHTML = [
+        { label: "sys2rust → Inspect Kernel Handles & PE/.NET", view: "sys2rust" },
+        { label: "fs2rust → Compute 5x Hashes & Inspect ADS", view: "fs2rust" },
+        { label: "forensics2rust → Correlate EVTX 4688 & Hives", view: "forensics2rust" }
+      ].map(m => `<button type="button" data-pivot-view="${m.view}">${m.label}</button>`).join("");
+      menu.style.left = Math.max(8, Math.min(x, window.innerWidth - 280)) + "px";
+      menu.style.top = Math.max(8, Math.min(y, window.innerHeight - 130)) + "px";
+      menu.classList.remove("hidden");
+      menu.querySelectorAll("[data-pivot-view]").forEach(b => b.addEventListener("click", () => {
+        menu.classList.add("hidden");
+        selectView(b.dataset.pivotView);
+      }));
+    }
+
+    function openPalette() {
+      const modal = document.getElementById("paletteModal");
+      modal.classList.remove("hidden");
+      const input = document.getElementById("paletteSearchInput");
+      input.value = "";
+      renderPaletteList("");
+      input.focus();
+    }
+
+    function renderPaletteList(q) {
+      const list = document.getElementById("paletteList");
+      const entries = [
+        ...RUNBOOKS.map(r => ({ label: `Runbook: ${r.title} (${r.suites})`, view: "runbooks" })),
+        ...Object.entries(DATASETS).map(([k, v]) => ({ label: `Suite: ${v.label}`, view: k }))
+      ].filter(e => e.label.toLowerCase().includes(q.toLowerCase()));
+      list.innerHTML = entries.map(e => `<button type="button" style="text-align:left;" data-pal-view="${e.view}">${escapeHtml(e.label)}</button>`).join("");
+      list.querySelectorAll("[data-pal-view]").forEach(b => b.addEventListener("click", () => {
+        document.getElementById("paletteModal").classList.add("hidden");
+        selectView(b.dataset.palView);
+      }));
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    // Event bindings
+    document.getElementById("shellModeSelect").addEventListener("change", e => { state.shellMode = e.target.value; renderAll(); });
+    document.getElementById("policyPillBtn").addEventListener("click", () => {
+      if (state.forensicLock || state.target === "usb-forensics" || DATASETS[state.activeView]?.lockedReadOnly) {
+        document.getElementById("footerStatus").textContent = "-32003 SAFETY REFUSAL: Locked to READ-ONLY";
+        return;
+      }
+      state.policy = state.policy === "readonly" ? "dryrun" : state.policy === "dryrun" ? "mutating" : "readonly";
+      renderAll();
+    });
+    document.getElementById("privBtn").addEventListener("click", () => { state.isAdmin = !state.isAdmin; renderAll(); });
+    document.getElementById("lockerBtn").addEventListener("click", () => { state.forensicLock = !state.forensicLock; renderAll(); });
+    document.getElementById("targetSelect").addEventListener("change", e => { state.target = e.target.value; renderAll(); });
+    document.getElementById("themeBtn").addEventListener("click", () => {
+      state.dark = !state.dark;
+      document.documentElement.setAttribute("data-theme", state.dark ? "dark" : "light");
+      renderTopBar();
+    });
+    document.getElementById("drawerToggleBtn").addEventListener("click", () => { state.drawerOpen = !state.drawerOpen; renderTopBar(); });
+    document.getElementById("paletteBtn").addEventListener("click", openPalette);
+    document.getElementById("closePaletteBtn").addEventListener("click", () => document.getElementById("paletteModal").classList.add("hidden"));
+    document.getElementById("paletteSearchInput").addEventListener("input", e => renderPaletteList(e.target.value));
+
+    document.getElementById("queryInput").addEventListener("input", e => { state.query = e.target.value; renderCenter(); renderInspector(); });
+    document.getElementById("chipAll").addEventListener("click", () => { state.riskFilter = false; state.diffOnly = false; renderCenter(); });
+    document.getElementById("chipRisk").addEventListener("click", () => { state.riskFilter = !state.riskFilter; renderCenter(); });
+    document.getElementById("chipDiff").addEventListener("click", () => { state.diffOnly = !state.diffOnly; renderCenter(); });
+    document.getElementById("pinBaselineBtn").addEventListener("click", () => {
+      state.pinnedBaseline = !state.pinnedBaseline;
+      document.getElementById("pinBaselineBtn").textContent = state.pinnedBaseline ? "Clear Baseline (Ctrl+B)" : "Pin Baseline (Ctrl+B)";
+      renderInspector();
+    });
+    document.getElementById("refreshBtn").addEventListener("click", () => {
+      if (state.activeView !== "sys2rust") selectView("sys2rust");
+      state.pinnedBaseline = true;
+      state.drifted = !state.drifted;
+      renderAll();
+    });
+    document.getElementById("toggleCliBtn").addEventListener("click", () => { state.cliOpen = !state.cliOpen; renderCenter(); });
+    document.getElementById("applyCliBtn").addEventListener("click", () => {
+      const val = document.getElementById("cliInput").value.toLowerCase();
+      if (val.includes("robocopy")) selectView("robocopy2rust");
+      else if (val.includes("android") || val.includes("fastboot")) selectView("android2rust");
+      else if (val.includes("mail")) selectView("mail2rust");
+      else if (val.includes("fs2rust")) selectView("fs2rust");
+      else if (val.includes("forensics")) selectView("forensics2rust");
+      else if (val.includes("sys2rust")) selectView("sys2rust");
+      else if (val.includes("net2rust")) selectView("net2rust");
+    });
+    document.getElementById("fallbackActionBtn").addEventListener("click", () => {
+      state.target = "offline-artifact";
+      document.getElementById("targetSelect").value = "offline-artifact";
+      selectView("forensics2rust");
+    });
+
+    document.querySelectorAll(".tab-btn").forEach(b => b.addEventListener("click", () => { state.inspectorTab = b.dataset.tab; renderInspector(); }));
+    document.querySelectorAll("#flagshipRail [data-view]").forEach(b => b.addEventListener("click", () => selectView(b.dataset.view)));
+    document.getElementById("railApprovalsBtn").addEventListener("click", () => { state.drawerOpen = true; renderTopBar(); });
+    document.addEventListener("click", e => {
+      if (!e.target.closest("#pivotMenu")) document.getElementById("pivotMenu").classList.add("hidden");
+    });
+
+    document.addEventListener("keydown", e => {
+      if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
+      else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "f") { e.preventDefault(); document.getElementById("queryInput").focus(); }
+      else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "l") { e.preventDefault(); state.cliOpen = !state.cliOpen; renderCenter(); }
+      else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "b") { e.preventDefault(); document.getElementById("pinBaselineBtn").click(); }
+      else if (e.key === "F5") { e.preventDefault(); document.getElementById("refreshBtn").click(); }
+      else if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "e") { e.preventDefault(); state.inspectorTab = "export"; renderInspector(); }
+      else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "a") { e.preventDefault(); state.drawerOpen = !state.drawerOpen; renderTopBar(); }
+      else if (e.ctrlKey && ["1","2","3","4"].includes(e.key)) {
+        e.preventDefault();
+        state.inspectorTab = ["json","hex","diff","export"][Number(e.key)-1];
+        renderInspector();
+      } else if (e.key === "Escape") {
+        document.getElementById("paletteModal").classList.add("hidden");
+        document.getElementById("pivotMenu").classList.add("hidden");
+      }
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>
