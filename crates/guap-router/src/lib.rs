@@ -28,6 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+pub mod cockpit;
+
+pub use cockpit::GuapFlagshipHost;
+
 pub const META_TOOL_COUNT: usize = 6;
 pub const CUSTODY_GENESIS_HASH: &str = "GENESIS";
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);

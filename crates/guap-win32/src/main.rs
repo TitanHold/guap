@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use guap_catalog::{CatalogConfig, SuiteCatalog};
-use guap_gui_win32::{Win32TableHostConfig, run_win32_suite};
+use guap_gui_win32::{Win32CockpitWindow, Win32TableHostConfig, run_win32_suite};
 use guap_mcp::ActionCommand;
-use guap_router::{RouterConfig, RouterEngine};
+use guap_router::{GuapFlagshipHost, RouterConfig, RouterEngine};
 use guap_runbooks::RunbookEngine;
-use guap_table::TableProvider;
+use guap_table::{GuapShellMode, TableProvider};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -99,6 +99,35 @@ fn default_host_config(dark_mode: bool) -> Win32TableHostConfig {
 }
 
 type ProvidersAndActions = (Vec<Arc<dyn TableProvider>>, Vec<Arc<dyn ActionCommand>>);
+
+pub fn build_flagship_host(args: &LaunchArgs) -> anyhow::Result<GuapFlagshipHost> {
+    let mut cat_cfg = if args.offline {
+        CatalogConfig::offline()
+    } else {
+        CatalogConfig::default()
+    };
+    if let Some(ref root) = args.workspace_root {
+        cat_cfg.workspace_root = Some(root.clone());
+    }
+    let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
+    let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+
+    let mut router_cfg = RouterConfig::default();
+    if let Some(ref sd) = args.state_dir {
+        router_cfg.state_dir = sd.clone();
+    }
+    let router = Arc::new(RouterEngine::new(
+        router_cfg,
+        Arc::clone(&catalog),
+        Arc::clone(&runbooks),
+    )?);
+    Ok(GuapFlagshipHost::new(catalog, runbooks, router))
+}
+
+pub fn build_win32_cockpit(args: &LaunchArgs) -> anyhow::Result<Win32CockpitWindow<GuapFlagshipHost>> {
+    let host = build_flagship_host(args)?;
+    Ok(Win32CockpitWindow::new(host, GuapShellMode::FlagshipAppliance))
+}
 
 pub fn collect_providers_and_actions(args: &LaunchArgs) -> anyhow::Result<ProvidersAndActions> {
     let mut cat_cfg = if args.offline {
@@ -209,5 +238,21 @@ mod tests {
         type RunSuiteFn =
             fn(Win32TableHostConfig, Vec<Arc<dyn TableProvider>>, Vec<Arc<dyn ActionCommand>>) -> anyhow::Result<()>;
         let _fn_ptr: RunSuiteFn = run_win32_suite;
+    }
+
+    #[test]
+    fn win32_cockpit_mounts_flagship_host_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = LaunchArgs {
+            offline: true,
+            light: false,
+            tool: None,
+            workspace_root: None,
+            state_dir: Some(tmp.path().to_path_buf()),
+        };
+        let cockpit = build_win32_cockpit(&args).unwrap();
+        assert!(cockpit.state().shell.ai_drawer_open);
+        assert!(cockpit.state().shell.current_snapshot.is_some());
+        assert_eq!(cockpit.host().mail2mail_status().fallback_suite, "mail2rust");
     }
 }

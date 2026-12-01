@@ -5,16 +5,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use guap_catalog::{CatalogConfig, SuiteCatalog};
-use guap_gui_iced::{IcedSuiteConfig, run_iced_suite};
-use guap_router::{RouterConfig, RouterEngine};
+use guap_gui_iced::{IcedSuiteConfig, run_iced_cockpit, run_iced_suite};
+use guap_router::{GuapFlagshipHost, RouterConfig, RouterEngine};
 use guap_runbooks::RunbookEngine;
-use guap_table::TableProvider;
+use guap_table::{GuapShellMode, TableProvider};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchArgs {
     pub offline: bool,
     pub light: bool,
+    pub cockpit: bool,
     pub tool: Option<String>,
     pub workspace_root: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
@@ -39,6 +40,7 @@ where
             "--version" | "-V" => return Ok(LaunchAction::Version),
             "--offline" => parsed.offline = true,
             "--light" => parsed.light = true,
+            "--cockpit" => parsed.cockpit = true,
             "--tool" => {
                 let value = iter
                     .next()
@@ -74,6 +76,7 @@ fn help_text() -> &'static str {
      --workspace-root <PATH>  Override sibling GUAP suites root directory\n    \
      --state-dir <PATH>       Override SQLite state & custody directory\n    \
      --light                  Start with light theme instead of dark mode\n    \
+     --cockpit                Launch unified 5-zone Flagship Cockpit UI\n    \
      --tool <TOOL_ID>         Select initial tab (e.g. catalog.suites, runbooks.findings)\n    \
      -h, --help               Print help and exit\n    \
      -V, --version            Print version and exit"
@@ -93,6 +96,28 @@ fn default_suite_config(dark_mode: bool) -> IcedSuiteConfig {
         dark_mode,
         window_size: (1380.0, 840.0),
     }
+}
+
+pub fn build_flagship_host(args: &LaunchArgs) -> Result<GuapFlagshipHost, String> {
+    let mut cat_cfg = if args.offline {
+        CatalogConfig::offline()
+    } else {
+        CatalogConfig::default()
+    };
+    if let Some(ref root) = args.workspace_root {
+        cat_cfg.workspace_root = Some(root.clone());
+    }
+    let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
+    let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+
+    let mut router_cfg = RouterConfig::default();
+    if let Some(ref sd) = args.state_dir {
+        router_cfg.state_dir = sd.clone();
+    }
+    let router = Arc::new(
+        RouterEngine::new(router_cfg, Arc::clone(&catalog), Arc::clone(&runbooks)).map_err(|e| e.to_string())?,
+    );
+    Ok(GuapFlagshipHost::new(catalog, runbooks, router))
 }
 
 pub fn collect_providers(args: &LaunchArgs) -> Result<Vec<Arc<dyn TableProvider>>, String> {
@@ -152,14 +177,29 @@ fn main() -> iced::Result {
         }
         LaunchAction::Run(args) => {
             init_tracing();
-            let providers = match collect_providers(&args) {
-                Ok(p) => p,
-                Err(err) => {
-                    eprintln!("{err}");
-                    std::process::exit(2);
-                }
-            };
-            run_iced_suite(default_suite_config(!args.light), providers)
+            if args.cockpit {
+                let host = match build_flagship_host(&args) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(2);
+                    }
+                };
+                run_iced_cockpit(
+                    host,
+                    GuapShellMode::FlagshipAppliance,
+                    "GUAP — Generalized Utility & Administration Platform (Cockpit)",
+                )
+            } else {
+                let providers = match collect_providers(&args) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        std::process::exit(2);
+                    }
+                };
+                run_iced_suite(default_suite_config(!args.light), providers)
+            }
         }
     }
 }
@@ -176,6 +216,7 @@ mod tests {
         let args = LaunchArgs {
             offline: true,
             light: false,
+            cockpit: false,
             tool: Some("catalog.suites".to_string()),
             workspace_root: None,
             state_dir: Some(tmp.path().to_path_buf()),
@@ -200,5 +241,22 @@ mod tests {
         let _ = grid.update(DataGridMessage::FilterChanged(String::new()));
         let _ = grid.update(DataGridMessage::ToggleDarkMode);
         assert!(!grid.dark_mode());
+    }
+
+    #[test]
+    fn iced_cockpit_mounts_flagship_host_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let args = LaunchArgs {
+            offline: true,
+            light: false,
+            cockpit: true,
+            tool: None,
+            workspace_root: None,
+            state_dir: Some(tmp.path().to_path_buf()),
+        };
+        let host = build_flagship_host(&args).unwrap();
+        let app = guap_gui_iced::IcedCockpitApp::new(host, GuapShellMode::FlagshipAppliance);
+        assert!(app.state().ai_drawer_open);
+        assert!(app.state().current_snapshot.is_some());
     }
 }

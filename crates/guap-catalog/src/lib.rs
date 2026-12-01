@@ -191,6 +191,64 @@ pub enum CatalogError {
     Execution(String, String),
 }
 
+/// Runtime availability status for the optional Python/`pywin32` `mail2mail` suite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mail2MailRuntimeStatus {
+    pub python_available: bool,
+    pub pywin32_available: bool,
+    pub status_label: String,
+    pub fallback_suite: &'static str,
+}
+
+/// Evaluates `mail2mail` availability from probed interpreter/COM flags, degrading cleanly to `mail2rust`.
+pub fn evaluate_mail2mail_runtime(python_available: bool, pywin32_available: bool) -> Mail2MailRuntimeStatus {
+    let status_label = match (python_available, pywin32_available) {
+        (true, true) => "available (Python + Outlook pywin32 COM ready)".to_string(),
+        (true, false) => {
+            "optional/unavailable (Python found without pywin32/Outlook COM — route .pst to mail2rust)".to_string()
+        }
+        (false, _) => "optional/unavailable (Python runtime absent — route .pst tasks to mail2rust)".to_string(),
+    };
+    Mail2MailRuntimeStatus {
+        python_available,
+        pywin32_available,
+        status_label,
+        fallback_suite: "mail2rust",
+    }
+}
+
+/// Probes host availability for the optional Python/`pywin32` `mail2mail` suite without failing portable deployments.
+pub fn probe_mail2mail_runtime(offline: bool) -> Mail2MailRuntimeStatus {
+    if offline {
+        return Mail2MailRuntimeStatus {
+            python_available: false,
+            pywin32_available: false,
+            status_label: "optional/unavailable (offline mode — route .pst tasks to mail2rust)".to_string(),
+            fallback_suite: "mail2rust",
+        };
+    }
+
+    let python_bin = find_on_path("python3")
+        .or_else(|| find_on_path("python"))
+        .or_else(|| find_on_path("python.exe"));
+    let Some(py_path) = python_bin else {
+        return evaluate_mail2mail_runtime(false, false);
+    };
+
+    let pywin32_available = if cfg!(windows) {
+        Command::new(&py_path)
+            .args(["-c", "import win32com.client"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    } else {
+        false
+    };
+    evaluate_mail2mail_runtime(true, pywin32_available)
+}
+
 /// Execution mode for catalog discovery and downstream calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CatalogMode {
@@ -2461,5 +2519,23 @@ for line in sys.stdin:
         if let Some(launch) = locate_suite_mcp_binary(Some(tmp_legacy.path()), spec, false) {
             assert!(launch.prefix_args.iter().any(|a| a.contains("all2pst")));
         }
+    }
+
+    #[test]
+    fn mail2mail_runtime_degrades_gracefully_to_mail2rust() {
+        let offline_status = probe_mail2mail_runtime(true);
+        assert!(!offline_status.python_available);
+        assert!(!offline_status.pywin32_available);
+        assert!(offline_status.status_label.starts_with("optional/unavailable"));
+        assert_eq!(offline_status.fallback_suite, "mail2rust");
+
+        let no_com = evaluate_mail2mail_runtime(true, false);
+        assert!(no_com.python_available);
+        assert!(!no_com.pywin32_available);
+        assert!(no_com.status_label.contains("optional/unavailable"));
+        assert_eq!(no_com.fallback_suite, "mail2rust");
+
+        let full = evaluate_mail2mail_runtime(true, true);
+        assert!(full.status_label.starts_with("available"));
     }
 }
