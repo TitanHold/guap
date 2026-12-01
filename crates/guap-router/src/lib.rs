@@ -2375,6 +2375,24 @@ impl ActionCommand for ManageScheduleMetaTool {
 // Desktop GUI Operator Actions & TableProviders
 // ============================================================================
 
+fn map_card_router_error(err: RouterError) -> McpToolError {
+    match err {
+        RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
+        RouterError::Catalog(cat_err @ (CatalogError::MutatingBlocked(_) | CatalogError::PolicyDenied(..))) => {
+            McpToolError::PolicyDenied(cat_err.to_string())
+        }
+        RouterError::Catalog(CatalogError::ToolNotFound(msg)) => McpToolError::NotFound(msg),
+        err @ RouterError::CardNotFound(_) => McpToolError::NotFound(err.to_string()),
+        RouterError::Catalog(cat_err @ (CatalogError::InvalidArguments(..) | CatalogError::AmbiguousTool(..))) => {
+            McpToolError::InvalidParams(cat_err.to_string())
+        }
+        err @ (RouterError::InvalidCardState(..) | RouterError::InvalidInput(..)) => {
+            McpToolError::InvalidParams(err.to_string())
+        }
+        other => McpToolError::ExecutionFailed(other.to_string()),
+    }
+}
+
 struct ApproveCardGuiAction {
     router: Arc<RouterEngine>,
 }
@@ -2403,21 +2421,23 @@ impl ActionCommand for ApproveCardGuiAction {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        if self.router.target_profile() == TargetProfile::UsbForensics {
+            return Err(McpToolError::PolicyDenied(
+                "Approving remediation cards is disabled in UsbForensics mode.".into(),
+            ));
+        }
         let card_id = args
             .get("card_id")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing 'card_id'".to_string()))?;
         if dry_run {
-            let card = self
-                .router
-                .get_card(card_id)
-                .map_err(|e| McpToolError::NotFound(e.to_string()))?;
+            let card = self.router.get_card(card_id).map_err(map_card_router_error)?;
             return Ok(json!({ "dry_run": true, "card": card }));
         }
         let updated = self
             .router
             .approve_card(card_id, "gui-operator")
-            .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+            .map_err(map_card_router_error)?;
         Ok(serde_json::to_value(updated)?)
     }
 }
@@ -2460,7 +2480,7 @@ impl ActionCommand for RejectCardGuiAction {
         let updated = self
             .router
             .reject_card(card_id, "gui-operator")
-            .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
+            .map_err(map_card_router_error)?;
         Ok(serde_json::to_value(updated)?)
     }
 }
@@ -4089,6 +4109,273 @@ for line in sys.stdin:
                     "expected SAFETY REFUSAL in cockpit undo error, got: {cockpit_err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gui_operator_actions_enforce_usb_forensics_lockout_and_error_code_mapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router = Arc::new(
+            RouterEngine::new(
+                RouterConfig {
+                    state_dir: state_dir.clone(),
+                    in_memory_db: false,
+                    ..RouterConfig::default()
+                },
+                Arc::clone(&cat),
+                Arc::clone(&rb),
+            )
+            .unwrap(),
+        );
+
+        let mut gui_reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        for action in RouterEngine::gui_operator_actions(Arc::clone(&router)) {
+            gui_reg.register_action(action);
+        }
+
+        let call_gui = |reg: &McpServerRegistry, id: u64, name: &str, args: Value| {
+            reg.handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": args }
+            }))
+            .unwrap()
+        };
+
+        // 1. Missing card -> -32601 across approve_card (dry_run=true/false), reject_card (dry_run=false), rollback_card (dry_run=true/false)
+        for (idx, (tool_name, args)) in [
+            (
+                "router.approve_card",
+                json!({ "card_id": "missing-card", "dry_run": true }),
+            ),
+            (
+                "router.approve_card",
+                json!({ "card_id": "missing-card", "dry_run": false, "confirm_destructive": true }),
+            ),
+            (
+                "router.reject_card",
+                json!({ "card_id": "missing-card", "dry_run": false, "confirm_destructive": true }),
+            ),
+            (
+                "router.rollback_card",
+                json!({ "card_id": "missing-card", "dry_run": true }),
+            ),
+            (
+                "router.rollback_card",
+                json!({ "card_id": "missing-card", "dry_run": false, "confirm_destructive": true }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = call_gui(&gui_reg, 800 + idx as u64, tool_name, args);
+            assert_eq!(
+                resp["error"]["code"],
+                json!(-32601),
+                "missing card for {tool_name} case {idx} returned {resp}"
+            );
+        }
+
+        // 2. Approve -> InvalidCardState (-32602) on approve/reject -> Rollback -> InvalidCardState (-32602) on rollback
+        let card_a = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Fax" }),
+                "Stage card A",
+                "Restore Fax",
+            )
+            .unwrap();
+
+        let parse_content_json = |resp: &Value| -> Value {
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(false),
+                "unexpected error response: {resp}"
+            );
+            let txt = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("result.content[0].text must be a string");
+            serde_json::from_str(txt).expect("content[0].text must be valid JSON")
+        };
+
+        let approve_dry = call_gui(
+            &gui_reg,
+            810,
+            "router.approve_card",
+            json!({ "card_id": card_a.card_id, "dry_run": true }),
+        );
+        let approve_dry_body = parse_content_json(&approve_dry);
+        assert_eq!(approve_dry_body["dry_run"], json!(true));
+        assert_eq!(approve_dry_body["card"]["status"], json!("pending"));
+
+        let approve_live = call_gui(
+            &gui_reg,
+            811,
+            "router.approve_card",
+            json!({ "card_id": card_a.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        let approve_live_body = parse_content_json(&approve_live);
+        assert_eq!(approve_live_body["status"], json!("executed"));
+
+        let re_approve = call_gui(
+            &gui_reg,
+            812,
+            "router.approve_card",
+            json!({ "card_id": card_a.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(re_approve["error"]["code"], json!(-32602));
+
+        let reject_executed = call_gui(
+            &gui_reg,
+            813,
+            "router.reject_card",
+            json!({ "card_id": card_a.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(reject_executed["error"]["code"], json!(-32602));
+
+        let rollback_live = call_gui(
+            &gui_reg,
+            814,
+            "router.rollback_card",
+            json!({ "card_id": card_a.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        let rollback_live_body = parse_content_json(&rollback_live);
+        assert_eq!(rollback_live_body["status"], json!("rolled_back"));
+
+        let re_rollback = call_gui(
+            &gui_reg,
+            815,
+            "router.rollback_card",
+            json!({ "card_id": card_a.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(re_rollback["error"]["code"], json!(-32602));
+
+        // 3. Reject pending card -> InvalidCardState (-32602) on approve/reject/rollback
+        let card_b = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Spooler" }),
+                "Stage card B",
+                "Restore Spooler",
+            )
+            .unwrap();
+        let reject_ok = call_gui(
+            &gui_reg,
+            820,
+            "router.reject_card",
+            json!({ "card_id": card_b.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        let reject_ok_body = parse_content_json(&reject_ok);
+        assert_eq!(reject_ok_body["status"], json!("rejected"));
+
+        let approve_rejected = call_gui(
+            &gui_reg,
+            821,
+            "router.approve_card",
+            json!({ "card_id": card_b.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(approve_rejected["error"]["code"], json!(-32602));
+
+        let re_reject = call_gui(
+            &gui_reg,
+            822,
+            "router.reject_card",
+            json!({ "card_id": card_b.card_id, "dry_run": false, "confirm_destructive": true }),
+        );
+        assert_eq!(re_reject["error"]["code"], json!(-32602));
+
+        let rollback_rejected = call_gui(
+            &gui_reg,
+            823,
+            "router.rollback_card",
+            json!({ "card_id": card_b.card_id, "dry_run": true }),
+        );
+        assert_eq!(rollback_rejected["error"]["code"], json!(-32602));
+
+        // 4. TargetProfile::UsbForensics locks out router.approve_card and router.rollback_card (-32003) on both dry_run=true and dry_run=false
+        let card_pending = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "Themes" }),
+                "Pending card for UsbForensics test",
+                "Restore Themes",
+            )
+            .unwrap();
+        let card_executed = router
+            .stage_fix(
+                "sys2rust/service_set_start_mode",
+                &json!({ "target": "WSearch" }),
+                "Executed card for UsbForensics test",
+                "Restore WSearch",
+            )
+            .unwrap();
+        let card_executed = router.approve_card(&card_executed.card_id, "prep-op").unwrap();
+
+        let usb_router = Arc::new(
+            RouterEngine::new(
+                RouterConfig {
+                    state_dir,
+                    in_memory_db: false,
+                    target_profile: TargetProfile::UsbForensics,
+                    ..RouterConfig::default()
+                },
+                cat,
+                rb,
+            )
+            .unwrap(),
+        );
+        let mut usb_gui_reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+        for action in RouterEngine::gui_operator_actions(usb_router) {
+            usb_gui_reg.register_action(action);
+        }
+
+        for (idx, (tool_name, args)) in [
+            (
+                "router.approve_card",
+                json!({ "card_id": card_pending.card_id, "dry_run": true }),
+            ),
+            (
+                "router.approve_card",
+                json!({ "card_id": card_pending.card_id, "dry_run": false, "confirm_destructive": true }),
+            ),
+            (
+                "router.approve_card",
+                json!({ "card_id": "missing-card", "dry_run": true }),
+            ),
+            (
+                "router.approve_card",
+                json!({ "card_id": "missing-card", "dry_run": false, "confirm_destructive": true }),
+            ),
+            (
+                "router.rollback_card",
+                json!({ "card_id": card_executed.card_id, "dry_run": true }),
+            ),
+            (
+                "router.rollback_card",
+                json!({ "card_id": card_executed.card_id, "dry_run": false, "confirm_destructive": true }),
+            ),
+            (
+                "router.rollback_card",
+                json!({ "card_id": "missing-card", "dry_run": true }),
+            ),
+            (
+                "router.rollback_card",
+                json!({ "card_id": "missing-card", "dry_run": false, "confirm_destructive": true }),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let resp = call_gui(&usb_gui_reg, 900 + idx as u64, tool_name, args);
+            assert_eq!(
+                resp["error"]["code"],
+                json!(-32003),
+                "UsbForensics {tool_name} case {idx} returned {resp}"
+            );
         }
     }
 }
