@@ -54,7 +54,7 @@ The roadmap extends GUAP to operate seamlessly across two deterministic operatio
 Designed for active workstations and servers undergoing triage or authorized maintenance:
 
 - **Volatile State & Native APIs:** Queries active TCP/UDP sockets, ETW trace sessions, running processes, loaded drivers, Windows Services / systemd units, and registry/system configuration via Win32/WMI/COM (Windows) and POSIX/procfs/sysfs (Linux/macOS).
-- **Deterministic Remediation:** Executes `guap-runbooks` workflows. Mutating tools (`77`) execute a `dry_run` preview first and create a `pending` SQLite **Approval Card** (`guap approvals approve <card_id>`) before committing host state changes.
+- **Deterministic Remediation & Compensating Rollback:** Executes `guap-runbooks` workflows. Mutating tools (`77`) execute a `dry_run` preview first and create a `pending` SQLite **Approval Card** (`guap approvals approve <card_id>`) before committing host state changes, while restorable `executed` cards support human-only compensating rollback (`guap approvals rollback <card_id> [--dry-run] [--json]` or Cockpit `1-Click Undo`).
 - **Offline AI Assistance:** Connects `guap-llm` exclusively to loopback addresses (`127.0.0.1`, `localhost`, `::1`) running a local `llama-server`.
 - **Graceful Degradation:** Falls back to unprivileged diagnostic checks when administrative elevation (UAC/root) is unavailable.
 
@@ -130,11 +130,11 @@ GUAP federates **326 MCP tools** (`249` read-only + `77` mutating) across **10 d
 ## 4. Ecosystem Crate Architecture
 
 ### Flagship Appliance (`guap` — 7 Crates)
-- `guap-catalog`: Suite discovery, tool schema indexing, and planned `target_mode` profile filtering.
-- `guap-runbooks`: Deterministic triage runbooks (6 live-host runbooks today; Runbook #7 `usb_offline_triage` planned).
-- `guap-router`: Token-frugal 6-meta-tool (`~800`-token) lazy MCP gateway (`guap_host_summary`, `guap_run_runbook`, `guap_find_tools`, `guap_call_readonly`, `guap_stage_fix`, `guap_manage_schedule`) and policy enforcement.
+- `guap-catalog`: Suite discovery, tool schema indexing, pre-spawn `validate_against_schema()` validation (`SuiteAvailability::Ready`), `target_mode` profile filtering, and `guap/rollback` dispatch (`rollback_tool()`).
+- `guap-runbooks`: Deterministic triage runbooks (6 live-host runbooks + Runbook #7 `usb_offline_triage`).
+- `guap-router`: Token-frugal 6-meta-tool (`< 4,800`-byte / `~800`-token) lazy MCP gateway (`guap_host_summary`, `guap_run_runbook`, `guap_find_tools` with `available_only`, `guap_call_readonly`, `guap_stage_fix`, `guap_manage_schedule`), policy enforcement, `rollback_card()` compensating rollback with `verify_custody_manifest_strict()`, and `GuapFlagshipHost` cockpit `Approve` / `1-Click Undo` (`RollbackCardGuiAction`).
 - `guap-llm`: `#![forbid(unsafe_code)]` loopback-only (`127.0.0.1` / `localhost` / `::1`) local `llama-server` client.
-- `guap-cli`: Unified `guap` CLI (`status`, `suites`, `tools`, `call`, `runbook`, `stage`, `approvals`, `job`, `custody`, `ask`, `mcp`, `bundle`) and `guap-mcp` binary.
+- `guap-cli`: Unified `guap` CLI (`status`, `suites`, `tools`, `call`, `runbook`, `stage`, `approvals` including `rollback`, `job`, `custody`, `ask`, `mcp`, `bundle`) and `guap-mcp` binary.
 - `guap-win32`: Zero-GPU native Windows `SysListView32` console (`WinSafe`).
 - `guap-iced`: Cross-platform `iced 0.14` console with `tiny-skia` software rendering support.
 

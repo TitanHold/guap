@@ -6,6 +6,13 @@ Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY
 ## [Unreleased]
 
 ### Added & Changed
+- **Pre-Spawn Schema Validation & Error-Code Preservation (`guap-catalog`)**: Enforced `guap_mcp::validate_against_schema()` inside `SuiteCatalog::call_tool()` when `SuiteAvailability::Ready` (before bridge flag injection and before subprocess spawn), rejecting invalid arguments without launching a child binary while preserving downstream `-32003` (`POLICY_DENIED`) and `-32602` (`INVALID_PARAMS`) JSON-RPC error codes and enforcing conditional-write `-32003` precedence.
+- **Compensating Rollback & Tamper-Checked Custody (`guap-router`, `guap-catalog`, `guap-cli`)**:
+  - Added `SuiteCatalog::rollback_tool()` invoking downstream JSON-RPC `guap/rollback` and `RouterEngine::rollback_card()` with strict `verify_custody_manifest_strict()` validation against `<card_id>.receipt.json` + `<card_id>.custody.json` prior to replay.
+  - Added atomic SQLite state transitions (`executed -> rolling_back -> rolled_back | rollback_failed`), `.rollback.receipt.json` + `.rollback.custody.json` Merkle custody chaining, and `TargetProfile::UsbForensics` `-32003` lockout.
+  - Added `guap approvals rollback <card_id> [--dry-run] [--json]` CLI subcommand.
+- **Cockpit Approval & 1-Click Undo Wiring (`guap-router`, `guap-win32`, `guap-iced`)**: Wired `GuapFlagshipHost::approve_mutating_card()` and `undo_executed_card()` (`RollbackCardGuiAction` in `RouterEngine::gui_operator_actions()`, strictly excluded from the 6 LLM meta-tools) with `-32003` `UsbForensics` lockout and error-code mapping.
+- **`guap_find_tools` `available_only` Filter**: Added `available_only` boolean parameter to `guap_find_tools` while keeping all 6 compact meta-tools strictly under the `< 4,800`-byte token budget.
 - **Automated Security Scanning & CI Hardening**: Added `.github/workflows/codeql.yml` (CodeQL analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
 - **Canonical MSRV & Tool Split Parity**: Standardized workspace MSRV to Rust `1.89` (`edition = "2024"`) and aligned federated tool classification across all 10 domain suites (`249` read-only + `77` mutating = `326` MCP tools).
 
