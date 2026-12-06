@@ -15,8 +15,8 @@ use std::time::Duration;
 use chrono::Utc;
 use guap_catalog::{CatalogError, GuapToolTargetMetadata, SuiteCatalog, TargetContext, TargetProfile, ToolExecMode};
 use guap_export::{
-    CustodyLeaf, CustodyManifest, ExportFormat, build_custody_manifest, hash_file_streaming, sha256_hex, sha512_hex,
-    verify_custody_manifest_strict, write_custody_manifest_json,
+    CustodyLeaf, CustodyManifest, ExportFormat, build_custody_manifest, hash_file_streaming, is_inside_root,
+    sha256_hex, sha512_hex, verify_custody_manifest_strict, write_custody_manifest_json,
 };
 use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode, RollbackSnapshot};
 use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary, find_runbook};
@@ -231,6 +231,17 @@ impl RouterEngine {
         catalog: Arc<SuiteCatalog>,
         runbooks: Arc<RunbookEngine>,
     ) -> Result<Self, RouterError> {
+        if let Some(root) = config
+            .protected_roots
+            .iter()
+            .find(|root| is_inside_root(&config.state_dir, root))
+        {
+            return Err(RouterError::PolicyDenied(format!(
+                "state_dir '{}' cannot reside inside protected root '{}'",
+                config.state_dir.display(),
+                root.display()
+            )));
+        }
         fs::create_dir_all(&config.state_dir)?;
         let mut conn = if config.in_memory_db {
             Connection::open_in_memory()?
@@ -4377,5 +4388,40 @@ for line in sys.stdin:
                 "UsbForensics {tool_name} case {idx} returned {resp}"
             );
         }
+    }
+
+    #[test]
+    fn router_engine_new_refuses_state_dir_inside_protected_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_root = tmp.path().join("custody");
+        fs::create_dir_all(&evidence_root).unwrap();
+        fs::create_dir_all(&custody_root).unwrap();
+
+        let catalog = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+
+        for bad_state_dir in [
+            evidence_root.clone(),
+            evidence_root.join("state"),
+            custody_root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("evidence")
+                .join("state"),
+        ] {
+            let mut cfg = RouterConfig::ephemeral(bad_state_dir);
+            cfg.protected_roots = vec![evidence_root.clone()];
+            let err = match RouterEngine::new(cfg, Arc::clone(&catalog), Arc::clone(&runbooks)) {
+                Ok(_) => panic!("expected RouterEngine::new to refuse overlapping state_dir"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, RouterError::PolicyDenied(_)), "unexpected error: {err}");
+        }
+
+        let mut ok_cfg = RouterConfig::ephemeral(custody_root.join("state"));
+        ok_cfg.protected_roots = vec![evidence_root];
+        assert!(RouterEngine::new(ok_cfg, catalog, runbooks).is_ok());
     }
 }

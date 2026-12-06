@@ -86,6 +86,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(sd) = args.state_dir {
         router_cfg.state_dir = sd;
     }
+    validate_state_dir(&router_cfg.state_dir, &router_cfg.protected_roots)?;
     let router = Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?);
     let registry = RouterEngine::build_mcp_registry(router);
 
@@ -94,4 +95,48 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     registry.serve_stdio()
+}
+
+fn validate_state_dir(state_dir: &std::path::Path, protected_roots: &[PathBuf]) -> anyhow::Result<()> {
+    for root in protected_roots {
+        if guap_export::is_inside_root(state_dir, root) {
+            anyhow::bail!(
+                "Safety Refusal: state_dir '{}' cannot reside inside protected root '{}'",
+                state_dir.display(),
+                root.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_state_dir_refuses_overlap_and_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence = tmp.path().join("evidence");
+        let custody = tmp.path().join("custody");
+        std::fs::create_dir_all(&evidence).unwrap();
+        std::fs::create_dir_all(&custody).unwrap();
+
+        let roots = vec![evidence.clone()];
+        assert!(validate_state_dir(&evidence, &roots).is_err());
+        assert!(validate_state_dir(&evidence.join("state"), &roots).is_err());
+        assert!(
+            validate_state_dir(
+                &custody
+                    .join("nonexistent")
+                    .join("..")
+                    .join("..")
+                    .join("evidence")
+                    .join("state"),
+                &roots
+            )
+            .is_err()
+        );
+        assert!(validate_state_dir(&custody.join("state"), &roots).is_ok());
+    }
 }

@@ -115,12 +115,12 @@ GUAP federates **326 MCP tools** (`249` read-only + `77` mutating) across **10 d
 | `fs2rust` | 32 | 24 | 8 | Active FS & Handle Inspection | `/mnt/evidence` Static Scans | `-32003` on Write |
 | `sys2rust` | 70 | 48 | 22 | Live Process / Driver Telemetry | Offline HKLM / System Triage | `-32003` on Mutate |
 | `winctl2rust` | 40 | 24 | 16 | Win32 Service / Policy Config | Offline SAM / SYSTEM Registry | `-32003` on Mutate |
-| `robocopy2rust` | 9 | 5 | 4 | Real-Time Mirror / Sync | Offline Image Stream Extract | `-32003` on Copy/Del |
+| `robocopy2rust` | 9 | 6 | 3 | Real-Time Mirror / Sync | Offline Image Stream Extract | `-32003` on Copy/Del |
 | `net2rust` | 68 | 55 | 13 | Active Socket / Packet Capture | Offline PCAP / Net Config | `-32003` on Interface Mod |
-| `chrome2rust` | 29 | 29 | 0 | Running Profile Extraction | Offline SQLite History / Cache | N/A (Read-Only) |
-| `mail2rust` | 15 | 15 | 0 | Live MAPI / OST Telemetry | Offline PST / OST / Mbox | N/A (Read-Only) |
-| `mail2mail` | 5 | 5 | 0 | Relay Transport Inspection | EML / MSG Stream Analysis | N/A (Read-Only) |
-| `android2rust` | 13 | 13 | 0 | Active ADB Stream Audit | Static Physical / Backup Audit | N/A (Read-Only) |
+| `chrome2rust` | 29 | 27 | 2 | Running Profile Extraction | Offline SQLite History / Cache | `-32003` on Mutate |
+| `mail2rust` | 15 | 8 | 7 | Live MAPI / OST Telemetry | Offline PST / OST / Mbox | `-32003` on Mutate |
+| `mail2mail` | 5 | 3 | 2 | Relay Transport Inspection | EML / MSG Stream Analysis | `-32003` on Mutate |
+| `android2rust` | 13 | 9 | 4 | Active ADB Stream Audit | Static Physical / Backup Audit | `-32003` on Mutate |
 | **Totals** | **326** | **249** | **77** | **Full System Access (Approval-Gated)** | **Read-Only Non-Destructive** | **Enforced `-32003`** |
 
 > Note: Under `R4-BASELINE-CHROME`, `chrome2rust` offline user-supplied-key / Linux `"peanuts"` forensic decryption is retained without Windows DPAPI (`CryptUnprotectData`) or OS keyring extraction.

@@ -402,13 +402,11 @@ fn check_write_separation(evidence_root: &Path, custody_dir: &Path) -> Result<()
     if evidence_root.as_os_str().is_empty() || custody_dir.as_os_str().is_empty() {
         return Ok(());
     }
-    let canon_ev = canonicalize_or_normalize(evidence_root);
-    let canon_cu = canonicalize_or_normalize(custody_dir);
-    if canon_cu.starts_with(&canon_ev) {
+    if guap_export::is_inside_root(custody_dir, evidence_root) {
         return Err(format!(
             "Write separation violation: custody_dir '{}' cannot reside inside evidence_root '{}'",
-            canon_cu.display(),
-            canon_ev.display()
+            custody_dir.display(),
+            evidence_root.display()
         ));
     }
     Ok(())
@@ -421,22 +419,44 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     let mut suffix_rev: Vec<Component<'_>> = Vec::new();
     let mut cur = Some(path);
     while let Some(p) = cur {
-        if let Ok(canon_base) = fs::canonicalize(p) {
+        let probe = if p.as_os_str().is_empty() { Path::new(".") } else { p };
+        if let Ok(canon_base) = fs::canonicalize(probe) {
             let mut out = canon_base;
             for comp in suffix_rev.into_iter().rev() {
-                if let Component::Normal(s) = comp {
-                    out.push(s);
+                match comp {
+                    Component::Normal(s) => out.push(s),
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        out.pop();
+                    }
+                    Component::RootDir | Component::Prefix(_) => {}
                 }
             }
             return out;
         }
-        let Some(name) = p.file_name() else {
+        let Some(last) = p.components().next_back() else {
             break;
         };
-        suffix_rev.push(Component::Normal(name));
-        cur = p.parent();
+        match last {
+            Component::Normal(_) | Component::ParentDir | Component::CurDir => {
+                suffix_rev.push(last);
+                cur = p.parent();
+            }
+            Component::RootDir | Component::Prefix(_) => break,
+        }
     }
-    path.to_path_buf()
+
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn probe_linux_mount_info(evidence_root: &Path) -> Option<MountVerification> {
@@ -548,5 +568,43 @@ mod tests {
         let manifest = runbook.custody_manifest.as_ref().unwrap();
         assert_eq!(manifest.edge_case_flags.len(), 3);
         verify_custody_manifest_strict(manifest).unwrap();
+    }
+
+    #[test]
+    fn usb_offline_triage_refuses_custody_parent_dir_traversal_into_evidence_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_base = tmp.path().join("custody");
+        fs::create_dir_all(&evidence_root).unwrap();
+        fs::create_dir_all(&custody_base).unwrap();
+
+        let escaping_custody = custody_base
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("evidence")
+            .join("leaked_custody");
+        let err = check_write_separation(&evidence_root, &escaping_custody).unwrap_err();
+        assert!(err.contains("Write separation violation"), "unexpected err: {err}");
+
+        let mut runbook = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root: evidence_root.clone(),
+            custody_dir: escaping_custody,
+            is_read_only_mount: true,
+            elevated_privileges: false,
+        });
+        let step1 = runbook.verify_mounts();
+        assert!(!step1.success);
+        assert!(step1.logs.iter().any(|l| l.contains("Write separation violation")));
+
+        // Traversal out of evidence_root into sibling custody directory is allowed.
+        let safe_custody = evidence_root
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("custody")
+            .join("case1");
+        assert!(check_write_separation(&evidence_root, &safe_custody).is_ok());
     }
 }
