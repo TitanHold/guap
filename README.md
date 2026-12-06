@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Status: Active Development — Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
 
-**`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`326` MCP tools: `249` read-only + `77` mutating)** behind **6 deterministic IT triage runbooks**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
+**`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`326` MCP tools: `249` read-only + `77` mutating)** behind **7 deterministic IT triage runbooks (6 live-host + `usb_offline_triage`)**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
 
 ---
 
@@ -35,9 +35,9 @@
 
 > See [ROADMAP.md](ROADMAP.md) for the full Dual-Mode architecture, 10-suite capability matrix, `metadata.json` schema extension, and planned CLI specifications.
 
-- **Phase 1 — Target-Mode Metadata & Capability Classification (Planned):** Add `target_mode` (`live-host` | `offline-artifact` | `dual`) schemas across all 10 suites, `available_in_profile()` filtering in `guap-catalog`, and `live-only` labeling in `guap-router`.
-- **Phase 2 — `usb-forensics` Policy Lock & Custody Chaining (Planned):** Hard-lock `PolicyMode::ReadOnlyOnly` (`-32003`), verify `ro,noexec,nosuid,nodev` evidence mounts, enforce write-separation between `--evidence-root` and `--custody-dir`, and wire `guap custody chain` / `verify`.
-- **Phase 3 — Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification (Planned):** Deliver `usb_offline_triage` (Runbook #7), `guap bundle create --profile usb-forensics`, `tiny-skia` profile/mount badges in `guap-iced`, and Tier-4 zero-write integrity checks in `guap-e2e`.
+- **Phase 1 — Target-Mode Metadata & Capability Classification (Core Implemented; GUI Badges Planned):** `target_mode` (`live-host` | `offline-artifact` | `dual`) schemas across all 10 suites, `tools_for_profile()` filtering in `guap-catalog`, and `available_in_profile` / `live-only` labeling in `guap-router` are implemented; mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced` remain planned.
+- **Phase 2 — `usb-forensics` Policy Lock & Custody Chaining (Core Implemented; Mount Flags Planned):** Hard-locked `PolicyMode::ReadOnlyOnly` (`-32003`), `--evidence-root` / `--custody-dir` write-separation checks, and `guap custody chain` / `verify` are implemented; runtime `ro,noexec,nosuid,nodev` evidence mount-flag verification remains planned.
+- **Phase 3 — Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification (CLI Implemented; GUI & Tier-4 E2E Planned):** `usb_offline_triage` (Runbook #7) and `guap bundle create --profile usb-forensics` / `verify` are implemented; `tiny-skia` / Win32 profile & mount badges and Tier-4 zero-write integrity checks in `guap-e2e` remain planned.
 
 ---
 
