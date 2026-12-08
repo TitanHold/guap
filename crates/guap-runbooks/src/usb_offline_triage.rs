@@ -50,10 +50,21 @@ impl UsbOfflineTriageRunbook {
         }
     }
 
-    /// Executes all 5 offline triage steps in deterministic order.
+    /// Executes offline triage steps only after strict mount verification succeeds.
     pub fn execute_all(&mut self) -> Vec<StepResult> {
+        let mount_table = fs::read_to_string("/proc/mounts").ok();
+        self.execute_all_with_mount_table(mount_table.as_deref())
+    }
+
+    fn execute_all_with_mount_table(&mut self, mount_table: Option<&str>) -> Vec<StepResult> {
+        let verify_mounts = self.verify_mounts_with_mount_table(mount_table);
+        if !verify_mounts.success {
+            self.step_results = vec![verify_mounts.clone()];
+            return self.step_results.clone();
+        }
+
         let results = vec![
-            self.verify_mounts(),
+            verify_mounts,
             self.parse_sys_hives(),
             self.audit_event_logs(),
             self.extract_browser(),
@@ -65,6 +76,11 @@ impl UsbOfflineTriageRunbook {
 
     /// Step 1: Validate read-only mount posture and evidence/custody write separation.
     pub fn verify_mounts(&mut self) -> StepResult {
+        let mount_table = fs::read_to_string("/proc/mounts").ok();
+        self.verify_mounts_with_mount_table(mount_table.as_deref())
+    }
+
+    fn verify_mounts_with_mount_table(&mut self, mount_table: Option<&str>) -> StepResult {
         let mut logs = vec![format!(
             "Step 1: Validating read-only mounts for {}...",
             self.context.evidence_root.display()
@@ -84,35 +100,66 @@ impl UsbOfflineTriageRunbook {
 
         if !self.context.is_read_only_mount {
             self.push_flag(EdgeCaseFlag::LiveOnlySkipped);
-            logs.push("WARNING: Target filesystem is not mounted strictly read-only!".to_string());
-            self.mount_verification = Some(MountVerification {
-                block_device: "unverified".to_string(),
-                fs_type: "unknown".to_string(),
-                mount_flags: vec!["rw".to_string()],
-                is_read_only_verified: false,
-            });
-        } else {
-            let detected_mount =
-                probe_linux_mount_info(&self.context.evidence_root).unwrap_or_else(|| MountVerification {
-                    block_device: self.context.evidence_root.display().to_string(),
-                    fs_type: "offline-image".to_string(),
-                    mount_flags: vec![
-                        "ro".to_string(),
-                        "noatime".to_string(),
-                        "nodev".to_string(),
-                        "noexec".to_string(),
-                        "nosuid".to_string(),
-                    ],
-                    is_read_only_verified: true,
-                });
+            self.mount_verification = Some(unverified_mount_verification());
+            logs.push(
+                "ERROR: Target context does not confirm a read-only mount; offline triage was not started.".to_string(),
+            );
+            return StepResult {
+                step_name: "verify_mounts",
+                success: false,
+                logs,
+            };
+        }
+
+        let Some(mount_table) = mount_table else {
+            self.mount_verification = Some(unverified_mount_verification());
+            logs.push("ERROR: Cannot read /proc/mounts; evidence-root mount flags are unverified, so offline triage was not started.".to_string());
+            return StepResult {
+                step_name: "verify_mounts",
+                success: false,
+                logs,
+            };
+        };
+
+        let Some(detected_mount) = probe_linux_mount_info_from_table(&self.context.evidence_root, mount_table) else {
+            self.mount_verification = Some(unverified_mount_verification());
+            logs.push(
+                "ERROR: No mounted filesystem could be matched to the evidence root; offline triage was not started."
+                    .to_string(),
+            );
+            return StepResult {
+                step_name: "verify_mounts",
+                success: false,
+                logs,
+            };
+        };
+
+        let required_flags = ["ro", "noatime", "nodev", "noexec", "nosuid"];
+        let missing_flags: Vec<&str> = required_flags
+            .iter()
+            .copied()
+            .filter(|required| !detected_mount.mount_flags.iter().any(|flag| flag == required))
+            .collect();
+        if !detected_mount.has_strict_forensic_flags() || !missing_flags.is_empty() {
             logs.push(format!(
-                "Mount verified read-only (device={}, fs={}, flags={})",
-                detected_mount.block_device,
-                detected_mount.fs_type,
-                detected_mount.mount_flags.join(",")
+                "ERROR: Evidence-root mount is not strictly verified; missing required flags: {}. Offline triage was not started.",
+                missing_flags.join(",")
             ));
             self.mount_verification = Some(detected_mount);
+            return StepResult {
+                step_name: "verify_mounts",
+                success: false,
+                logs,
+            };
         }
+
+        logs.push(format!(
+            "Mount verified read-only (device={}, fs={}, flags={})",
+            detected_mount.block_device,
+            detected_mount.fs_type,
+            detected_mount.mount_flags.join(",")
+        ));
+        self.mount_verification = Some(detected_mount);
 
         StepResult {
             step_name: "verify_mounts",
@@ -459,8 +506,16 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
-fn probe_linux_mount_info(evidence_root: &Path) -> Option<MountVerification> {
-    let raw = fs::read_to_string("/proc/mounts").ok()?;
+fn unverified_mount_verification() -> MountVerification {
+    MountVerification {
+        block_device: "unverified".to_string(),
+        fs_type: "unknown".to_string(),
+        mount_flags: Vec::new(),
+        is_read_only_verified: false,
+    }
+}
+
+fn probe_linux_mount_info_from_table(evidence_root: &Path, raw: &str) -> Option<MountVerification> {
     let target = canonicalize_or_normalize(evidence_root);
     let target_str = target.to_string_lossy();
     let mut best_match: Option<(usize, String, String, Vec<String>)> = None;
@@ -498,6 +553,13 @@ mod tests {
 
     use super::*;
 
+    fn mount_table_for(evidence_root: &Path, flags: &str) -> String {
+        format!(
+            "/dev/test {} ext4 {flags} 0 0\n",
+            canonicalize_or_normalize(evidence_root).display()
+        )
+    }
+
     #[test]
     fn usb_offline_triage_executes_5_steps_cleanly_on_valid_ro_evidence_root() {
         let tmp = tempfile::tempdir().unwrap();
@@ -513,13 +575,14 @@ mod tests {
 
         let ctx = TargetContext {
             active_profile: TargetProfile::UsbForensics,
-            evidence_root,
+            evidence_root: evidence_root.clone(),
             custody_dir: custody_dir.clone(),
             is_read_only_mount: true,
             elevated_privileges: false,
         };
         let mut runbook = UsbOfflineTriageRunbook::new(ctx);
-        let results = runbook.execute_all();
+        let mount_table = mount_table_for(&evidence_root, "ro,noatime,nodev,noexec,nosuid");
+        let results = runbook.execute_all_with_mount_table(Some(&mount_table));
 
         assert_eq!(results.len(), 5);
         assert_eq!(results[0].step_name, "verify_mounts");
@@ -537,37 +600,60 @@ mod tests {
     }
 
     #[test]
-    fn usb_offline_triage_reports_encrypted_hibernation_and_live_only_flags() {
+    fn usb_offline_triage_reports_encrypted_and_hibernation_flags() {
         let tmp = tempfile::tempdir().unwrap();
         let evidence_root = tmp.path().join("evidence_encrypted");
         let custody_dir = tmp.path().join("custody_out");
         fs::create_dir_all(&evidence_root).unwrap();
-        // Present hiberfil.sys + missing SYSTEM hive + is_read_only_mount=false
         fs::write(evidence_root.join("hiberfil.sys"), b"HIBR").unwrap();
 
         let ctx = TargetContext {
             active_profile: TargetProfile::UsbForensics,
-            evidence_root,
+            evidence_root: evidence_root.clone(),
             custody_dir,
-            is_read_only_mount: false,
+            is_read_only_mount: true,
             elevated_privileges: false,
         };
         let mut runbook = UsbOfflineTriageRunbook::new(ctx);
-        let results = runbook.execute_all();
+        let mount_table = mount_table_for(&evidence_root, "ro,noatime,nodev,noexec,nosuid");
+        let results = runbook.execute_all_with_mount_table(Some(&mount_table));
 
         assert_eq!(results.len(), 5);
-        assert!(results[0].success); // verify_mounts warns and flags LiveOnlySkipped
-        assert!(!results[1].success); // parse_sys_hives fails with VolumeEncrypted
-        assert!(results[2].success); // audit_event_logs detects HibernationActive
-        assert!(results[4].success); // generate_manifest records all detected flags
+        assert!(results[0].success);
+        assert!(!results[1].success);
+        assert!(results[2].success);
+        assert!(results[4].success);
 
-        assert!(runbook.detected_flags.contains(&EdgeCaseFlag::LiveOnlySkipped));
         assert!(runbook.detected_flags.contains(&EdgeCaseFlag::VolumeEncrypted));
         assert!(runbook.detected_flags.contains(&EdgeCaseFlag::HibernationActive));
+        assert!(!runbook.detected_flags.contains(&EdgeCaseFlag::LiveOnlySkipped));
 
         let manifest = runbook.custody_manifest.as_ref().unwrap();
-        assert_eq!(manifest.edge_case_flags.len(), 3);
+        assert_eq!(manifest.edge_case_flags.len(), 2);
         verify_custody_manifest_strict(manifest).unwrap();
+    }
+
+    #[test]
+    fn usb_offline_triage_does_not_start_without_read_only_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_root).unwrap();
+        let mut runbook = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root: evidence_root.clone(),
+            custody_dir: tmp.path().join("custody"),
+            is_read_only_mount: false,
+            elevated_privileges: false,
+        });
+        let mount_table = mount_table_for(&evidence_root, "ro,noatime,nodev,noexec,nosuid");
+
+        let results = runbook.execute_all_with_mount_table(Some(&mount_table));
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert!(results[0].logs.iter().any(|log| log.contains("not started")));
+        assert!(runbook.detected_flags.contains(&EdgeCaseFlag::LiveOnlySkipped));
+        assert!(runbook.custody_manifest.is_none());
     }
 
     #[test]
@@ -606,5 +692,70 @@ mod tests {
             .join("custody")
             .join("case1");
         assert!(check_write_separation(&evidence_root, &safe_custody).is_ok());
+    }
+
+    #[test]
+    fn usb_offline_triage_fails_closed_when_proc_mounts_is_unavailable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_dir = tmp.path().join("custody");
+        fs::create_dir_all(&evidence_root).unwrap();
+        let mut runbook = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root,
+            custody_dir: custody_dir.clone(),
+            is_read_only_mount: true,
+            elevated_privileges: false,
+        });
+
+        let results = runbook.execute_all_with_mount_table(None);
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert!(results[0].logs.iter().any(|log| log.contains("/proc/mounts")));
+        assert!(!runbook.mount_verification.as_ref().unwrap().is_read_only_verified);
+        assert!(runbook.custody_manifest.is_none());
+        assert!(!custody_dir.exists());
+    }
+
+    #[test]
+    fn usb_offline_triage_rejects_mount_missing_a_strict_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_root).unwrap();
+        let mut runbook = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root: evidence_root.clone(),
+            custody_dir: tmp.path().join("custody"),
+            is_read_only_mount: true,
+            elevated_privileges: false,
+        });
+        let mount_table = mount_table_for(&evidence_root, "ro,noatime,nodev,nosuid");
+
+        let result = runbook.verify_mounts_with_mount_table(Some(&mount_table));
+
+        assert!(!result.success);
+        assert!(result.logs.iter().any(|log| log.contains("noexec")));
+    }
+
+    #[test]
+    fn usb_offline_triage_verifies_mount_matching_evidence_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_dir = tmp.path().join("custody");
+        fs::create_dir_all(&evidence_root).unwrap();
+        let mut runbook = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root: evidence_root.clone(),
+            custody_dir,
+            is_read_only_mount: true,
+            elevated_privileges: false,
+        });
+        let mount_table = mount_table_for(&evidence_root, "ro,noatime,nodev,noexec,nosuid");
+
+        let result = runbook.verify_mounts_with_mount_table(Some(&mount_table));
+
+        assert!(result.success);
+        assert_eq!(runbook.mount_verification.as_ref().unwrap().block_device, "/dev/test");
     }
 }
