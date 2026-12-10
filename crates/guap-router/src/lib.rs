@@ -2863,7 +2863,7 @@ mod tests {
         let err = router.approve_card(&card.card_id, "unit-test-operator").unwrap_err();
         assert!(
             matches!(err, RouterError::StaleCard(ref id, _) if id == &card.card_id),
-            "{err}"
+            "approve_card should refuse a card whose preview changed"
         );
         let after = router.get_card(&card.card_id).unwrap();
         assert_eq!(after.status, "stale");
