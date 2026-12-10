@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Status: Active Development — Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
 
-**`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`326` MCP tools: `249` read-only + `77` mutating)** behind **7 deterministic IT triage runbooks (6 live-host + `usb_offline_triage`)**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
+**`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`329` MCP tools: `250` read-only + `79` mutating)** behind **7 deterministic IT triage runbooks (6 live-host + `usb_offline_triage`)**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
 
 ---
 
@@ -24,7 +24,7 @@
 ## Safety & Privacy Invariants
 
 1. **Strictly Single-Machine & Loopback-Only:** Zero inbound network daemon, zero cloud SaaS dependency, and `guap-llm` physically refuses non-loopback endpoints (`127.0.0.1` / `localhost` / `::1`) so endpoint telemetry never leaves the machine.
-2. **Tiered Autonomy, Pre-Spawn Schema Gates & Human-Only Rollback:** All `249` read-only tools execute freely; `SuiteCatalog::call_tool()` validates arguments against `input_schema` via `validate_against_schema()` before spawning ready downstream binaries (preserving `-32003`/`-32602` error codes without launching a child process on invalid parameters). Mutating fixes (`77` tools) run a non-destructive `dry_run` preview first and create a `pending` SQLite **Approval Card** that cannot execute without explicit human sign-off (`guap approvals approve <card_id>` or Cockpit `Approve`). Executed cards with a restorable `RollbackSnapshot` support human-only compensating rollback (`guap approvals rollback <card_id> [--dry-run] [--json]` or Cockpit `1-Click Undo`, backed by `RollbackCardGuiAction` and excluded from the 6 LLM meta-tools).
+2. **Tiered Autonomy, Pre-Spawn Schema Gates & Human-Only Rollback:** All `250` read-only tools execute freely; `SuiteCatalog::call_tool()` validates arguments against `input_schema` via `validate_against_schema()` before spawning ready downstream binaries (preserving `-32003`/`-32602` error codes without launching a child process on invalid parameters). Mutating fixes (`79` tools) run a non-destructive `dry_run` preview first and create a `pending` SQLite **Approval Card** that cannot execute without explicit human sign-off (`guap approvals approve <card_id>` or Cockpit `Approve`). Executed cards with a restorable `RollbackSnapshot` support human-only compensating rollback (`guap approvals rollback <card_id> [--dry-run] [--json]` or Cockpit `1-Click Undo`, backed by `RollbackCardGuiAction` and excluded from the 6 LLM meta-tools).
 3. **Cryptographic Custody & Strict Receipt Verification:** Every runbook report, approved remediation, and compensating rollback emits a dual SHA-256 + SHA-512 Merkle `CustodyManifest`; `RouterEngine::rollback_card()` runs `verify_custody_manifest_strict()` against `<card_id>.receipt.json` + `<card_id>.custody.json` before replay (rejecting tampered receipts) and chains `.rollback.receipt.json` + `.rollback.custody.json` via atomic SQLite transitions (`executed -> rolling_back -> rolled_back | rollback_failed`).
 4. **Clean-Room Rust:** `#![forbid(unsafe_code)]` across all crates (with Win32 FFI isolated inside `guap-gui-win32`), zero credential extraction, and zero cross-process injection or API hooking.
 5. **Non-Destructive Live-Boot-USB Forensics (`usb-forensics`):** When running under `--profile usb-forensics`, GUAP enforces `PolicyMode::ReadOnlyOnly` (immediate JSON-RPC `-32003` refusal on staging, approval, rollback, and writes), verifies `--evidence-root` / `--custody-dir` write separation, and isolates custody outputs to `--custody-dir`.
@@ -36,7 +36,7 @@
 > See [ROADMAP.md](ROADMAP.md) for the full Dual-Mode architecture, 10-suite capability matrix, `metadata.json` schema extension, and planned CLI specifications.
 
 - **Phase 1 — Target-Mode Metadata & Capability Classification (Core Implemented; GUI Badges Planned):** `target_mode` (`live-host` | `offline-artifact` | `dual`) schemas across all 10 suites, `tools_for_profile()` filtering in `guap-catalog`, and `available_in_profile` / `live-only` labeling in `guap-router` are implemented; mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced` remain planned.
-- **Phase 2 — `usb-forensics` Policy Lock & Custody Chaining (Core Implemented; Mount Flags Planned):** Hard-locked `PolicyMode::ReadOnlyOnly` (`-32003`), `--evidence-root` / `--custody-dir` write-separation checks, and `guap custody chain` / `verify` are implemented; runtime `ro,noexec,nosuid,nodev` evidence mount-flag verification remains planned.
+- **Phase 2 — `usb-forensics` Policy Lock & Custody Chaining (Core Implemented; Linux Mount Flags Implemented, Windows/macOS Planned):** Hard-locked `PolicyMode::ReadOnlyOnly` (`-32003`), `--evidence-root` / `--custody-dir` write-separation checks, and `guap custody chain` / `verify` are implemented; runtime evidence mount-flag verification (`ro,noatime,nodev,noexec,nosuid` via `/proc/mounts`) is implemented on Linux and fails closed; Runbook #7 therefore refuses to start on Windows and macOS until native read-only volume verification lands.
 - **Phase 3 — Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification (CLI Implemented; GUI & Tier-4 E2E Planned):** `usb_offline_triage` (Runbook #7) and `guap bundle create --profile usb-forensics` / `verify` are implemented; `tiny-skia` / Win32 profile & mount badges and Tier-4 zero-write integrity checks in `guap-e2e` remain planned.
 
 ---
@@ -44,7 +44,7 @@
 ## Quick Start
 
 ```powershell
-# Inspect discovered suites, 326 indexed tools, and local AI readiness
+# Inspect discovered suites, 329 indexed tools, and local AI readiness
 cargo run -p guap-cli -- status
 
 # Execute a deterministic IT triage runbook with Merkle custody receipt

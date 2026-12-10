@@ -11,10 +11,10 @@ PackageUrl: https://guap.ca/guap/
 License: Apache-2.0
 LicenseUrl: https://github.com/adpaolucci/guap/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Andrew D. Paolucci
-ShortDescription: Pure-Rust single-machine offline AI and IT administration appliance federating 10 domain suites (326 MCP tools) with deterministic runbooks, Approval Cards, and dual GUIs.
+ShortDescription: Pure-Rust single-machine offline AI and IT administration appliance federating 10 domain suites (329 MCP tools) with deterministic runbooks, Approval Cards, and dual GUIs.
 Description: >-
   GUAP (Generalized Utility & Administration Platform) is a single-machine, pure-Rust offline AI
-  and human IT administration appliance unifying 10 GUAP domain suites (326 MCP tools) behind
+  and human IT administration appliance unifying 10 GUAP domain suites (329 MCP tools) behind
   6 deterministic runbooks, a 6-meta-tool lazy MCP router, SQLite human Approval Cards,
   SHA-256/512 Merkle custody receipts, loopback-only llama-server inference, and dual Win32/Iced consoles.
 Moniker: guap

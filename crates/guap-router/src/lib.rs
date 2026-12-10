@@ -2040,7 +2040,7 @@ impl ActionCommand for FindToolsMetaTool {
     }
 
     fn description(&self) -> &'static str {
-        "Search the 326-tool GUAP catalog by keyword/domain/suite and lazy-load 1..=5 JSON schemas"
+        "Search the 329-tool GUAP catalog by keyword/domain/suite and lazy-load 1..=5 JSON schemas"
     }
 
     fn risk_level(&self) -> ActionRiskLevel {
