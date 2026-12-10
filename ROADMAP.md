@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Status: Active Development — Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
 
-`adpaolucci/guap` · Rust Edition 2024 · MSRV 1.89 · `#![forbid(unsafe_code)]` · Apache-2.0
+`TitanHold/guap` · Rust Edition 2024 · MSRV 1.89 · `#![forbid(unsafe_code)]` · Apache-2.0
 
 ---
 
