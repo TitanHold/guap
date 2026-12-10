@@ -168,7 +168,8 @@ impl UsbOfflineTriageRunbook {
         }
     }
 
-    /// Step 2: Inspect offline SYSTEM / SOFTWARE / SAM registry hives or flag encrypted volumes.
+    /// Step 2: Check that the offline SYSTEM / SOFTWARE / SAM / SECURITY hive files exist and record
+    /// their sizes. This step does not parse the hives; use forensics2rust `hive.*` tools for that.
     pub fn parse_sys_hives(&mut self) -> StepResult {
         let candidates = [
             self.context.evidence_root.join("Windows/System32/config/SYSTEM"),
@@ -181,7 +182,12 @@ impl UsbOfflineTriageRunbook {
         let found_system = candidates.iter().find(|p| p.is_file());
         let Some(system_hive) = found_system else {
             self.push_flag(EdgeCaseFlag::VolumeEncrypted);
-            logs.push("ERROR: SYSTEM hive missing or unreadable. Volume may be encrypted.".to_string());
+            logs.push(
+                "ERROR: SYSTEM hive not found at any expected path. GUAP does not test for encryption: an \
+                 encrypted volume, a non-Windows volume, or a wrong --evidence-root all look the same here. \
+                 The VOLUME_ENCRYPTED flag is set as a hint only."
+                    .to_string(),
+            );
             return StepResult {
                 step_name: "parse_sys_hives",
                 success: false,

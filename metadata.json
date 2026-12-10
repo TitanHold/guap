@@ -15,7 +15,7 @@
   "requestFramePermissions": [],
   "majorCapabilities": [
     "Dynamic federation of all 10 GUAP suites (329 MCP tools across sys2rust, net2rust, forensics2rust, winctl2rust, fs2rust, chrome2rust, mail2rust, mail2mail, android2rust, robocopy2rust)",
-    "6 deterministic <200ms IT triage runbooks with GuapQuery filtering and SHA-256/512 Merkle CustodyManifest receipts",
+    "6 deterministic IT triage runbooks with GuapQuery filtering and SHA-256/512 Merkle CustodyManifest receipts",
     "6-meta-tool (~800-token) lazy MCP gateway eliminating 329-schema context bloat",
     "Tiered Autonomy Policy Engine: read-only tools run freely; mutating fixes require dry_run preview + SQLite Approval Card + human sign-off",
     "Offline localhost llama-server OpenAI-compatible tool-calling agent loop (zero external API keys)",

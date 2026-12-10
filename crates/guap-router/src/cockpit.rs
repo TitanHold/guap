@@ -98,7 +98,9 @@ impl GuapFlagshipHost {
                 can_undo: is_reversible,
             },
             "rolled_back" => ApprovalStatus::RolledBack,
-            "rejected" => ApprovalStatus::Rejected,
+            // guap-kit's ApprovalStatus has no Stale variant yet. Show a stale card as closed
+            // rather than Pending, because it can no longer be approved and must be re-staged.
+            "rejected" | "stale" => ApprovalStatus::Rejected,
             _ => ApprovalStatus::Pending,
         };
 

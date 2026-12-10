@@ -742,22 +742,22 @@ impl SuiteCatalog {
                     && extra_flags.iter().any(|f| f == "--dry-run-only")
                     && is_unrecognized_dry_run_only_error(&msg) =>
             {
-                // Safe fallback for downstream suite binaries not yet updated with `--dry-run-only`:
-                // `call_tool` has ALREADY gated on `supports_dry_run_arg == true`, forced `dry_run = true`,
-                // and stripped `confirm_destructive`.
-                let mut fallback_flags: Vec<String> =
-                    extra_flags.into_iter().filter(|f| f != "--dry-run-only").collect();
-                if suite.supports_allow_mutating_flag {
-                    fallback_flags.push("--allow-mutating".to_string());
-                }
-                invoke_mcp_stdio_call(
-                    launch,
-                    &fallback_flags,
-                    &tool.tool_name,
-                    &Value::Object(arg_obj),
-                    self.config.call_timeout,
-                )
-                .map_err(|err| map_stdio_call_error(&tool.qualified_id, err))?
+                // A suite binary that predates `--dry-run-only` must never be re-launched with
+                // `--allow-mutating` just to produce a preview (C23). Return a non-executing plan.
+                return Ok(ToolCallOutcome {
+                    suite_id: tool.suite_id.clone(),
+                    tool_name: tool.tool_name.clone(),
+                    qualified_id: tool.qualified_id.clone(),
+                    exec_mode: exec_mode_label,
+                    simulated: true,
+                    payload: json!({
+                        "dry_run": true,
+                        "simulated_preview": true,
+                        "reason": "Suite binary does not support --dry-run-only; refusing to escalate a preview to --allow-mutating. Synthesized non-executing preview plan.",
+                        "target_tool": tool.qualified_id,
+                        "planned_arguments": arg_obj,
+                    }),
+                });
             }
             Err(err) => return Err(map_stdio_call_error(&tool.qualified_id, err)),
         };
@@ -853,13 +853,8 @@ impl SuiteCatalog {
             ToolExecMode::ReadOnly => unreachable!(),
         };
 
-        let payload_res = invoke_mcp_stdio_method(
-            launch,
-            &extra_flags,
-            "guap/rollback",
-            params.clone(),
-            self.config.call_timeout,
-        );
+        let payload_res =
+            invoke_mcp_stdio_method(launch, &extra_flags, "guap/rollback", params, self.config.call_timeout);
 
         let payload = match payload_res {
             Ok(val) => val,
@@ -868,19 +863,26 @@ impl SuiteCatalog {
                     && extra_flags.iter().any(|f| f == "--dry-run-only")
                     && is_unrecognized_dry_run_only_error(&msg) =>
             {
-                let mut fallback_flags: Vec<String> =
-                    extra_flags.into_iter().filter(|f| f != "--dry-run-only").collect();
-                if suite.supports_allow_mutating_flag {
-                    fallback_flags.push("--allow-mutating".to_string());
-                }
-                invoke_mcp_stdio_method(
-                    launch,
-                    &fallback_flags,
-                    "guap/rollback",
-                    params,
-                    self.config.call_timeout,
-                )
-                .map_err(|err| map_stdio_call_error(&qualified_id, err))?
+                // Never escalate a rollback preview to `--allow-mutating` (C23).
+                return Ok(ToolCallOutcome {
+                    suite_id: suite.suite_id.clone(),
+                    tool_name: snapshot.action.clone(),
+                    qualified_id,
+                    exec_mode: exec_mode_label,
+                    simulated: true,
+                    payload: json!({
+                        "dry_run": true,
+                        "simulated_preview": true,
+                        "would_rollback": true,
+                        "rolled_back": false,
+                        "reason": "Suite binary does not support --dry-run-only; refusing to escalate a rollback preview to --allow-mutating.",
+                        "snapshot_id": snapshot.snapshot_id,
+                        "action": snapshot.action,
+                        "target": snapshot.target,
+                        "restore_hint": snapshot.restore_hint,
+                        "before_state": snapshot.before_state,
+                    }),
+                });
             }
             Err(err) => return Err(map_stdio_call_error(&qualified_id, err)),
         };
@@ -1536,9 +1538,8 @@ fn build_downstream_extra_flags(
         match exec_mode {
             ToolExecMode::ReadOnly => {}
             ToolExecMode::DryRunPreview => {
-                // Prefer least-privilege `--dry-run-only` (`PolicyMode::DryRunOnly`);
-                // `call_tool` falls back to `--allow-mutating` only if a legacy suite binary
-                // rejects `--dry-run-only` as an unknown flag.
+                // Least-privilege `--dry-run-only` (`PolicyMode::DryRunOnly`). If a legacy suite
+                // binary rejects it, `call_tool` returns a non-executing preview instead.
                 extra_flags.push("--dry-run-only".to_string());
             }
             ToolExecMode::ApprovedMutating => {
@@ -3517,11 +3518,33 @@ for line in sys.stdin:
             CatalogError::Execution(ref q, ref m) if q == "sys2rust/err_32603" && m.contains("internal backend")
         ));
 
-        // --dry-run-only CLI rejection fallback still triggers via StdioCallError::Other
-        let dry_ok = cat
-            .call_tool("sys2rust/ok_mut", &json!({}), ToolExecMode::DryRunPreview)
-            .expect("--dry-run-only fallback must still succeed");
-        assert_eq!(dry_ok.payload["ok"], json!(true));
+        // A suite that rejects --dry-run-only must NOT be re-launched with --allow-mutating
+        // for a preview (C23). The mock would answer {"ok": true} if it were re-launched.
+        let dry = cat
+            .call_tool(
+                "sys2rust/ok_mut",
+                &json!({ "target": "svc" }),
+                ToolExecMode::DryRunPreview,
+            )
+            .expect("preview falls back to a non-executing plan");
+        assert!(dry.simulated);
+        assert_eq!(dry.payload["simulated_preview"], json!(true));
+        assert_eq!(dry.payload["dry_run"], json!(true));
+        assert!(dry.payload.get("ok").is_none(), "suite must not have been re-launched");
+
+        let dry_rb = cat
+            .rollback_tool(
+                "sys2rust",
+                &guap_mcp::RollbackSnapshot::new("mock_action", "svc", json!({}), "restore", true),
+                ToolExecMode::DryRunPreview,
+            )
+            .expect("rollback preview falls back to a non-executing plan");
+        assert!(dry_rb.simulated);
+        assert_eq!(dry_rb.payload["rolled_back"], json!(false));
+        assert!(
+            dry_rb.payload.get("ok").is_none(),
+            "suite must not have been re-launched"
+        );
 
         let snap_for =
             |target: &str| guap_mcp::RollbackSnapshot::new("mock_action", target, json!({}), "restore", true);
