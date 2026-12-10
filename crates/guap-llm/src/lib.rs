@@ -1194,7 +1194,7 @@ mod tests {
                                 "type": "function",
                                 "function": {
                                     "name": "guap_stage_fix",
-                                    "arguments": "{\"tool\":\"sys2rust/service_set_start_mode\",\"arguments\":{\"target\":\"Fax\"},\"rationale\":\"Disable unused Fax service\",\"rollback_hint\":\"Set back to Manual\"}"
+                                    "arguments": "{\"tool\":\"sys2rust/hw_service_control\",\"arguments\":{\"target\":\"Fax\"},\"rationale\":\"Disable unused Fax service\",\"rollback_hint\":\"Set back to Manual\"}"
                                 }
                             }]
                         }

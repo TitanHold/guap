@@ -2130,6 +2130,8 @@ fn extract_mcp_text_content(result: &Value) -> Option<String> {
 
 fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
     let entries: &[(&str, &str, bool)] = match spec.suite_id {
+        // Every name here must be a real tool in the suite's metadata.json. The
+        // `synthetic_catalog_names_match_suite_metadata` test checks this.
         "sys2rust" => &[
             (
                 "hw_services",
@@ -2139,24 +2141,33 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
             ("hw_drivers", "Enumerate loaded kernel and filesystem drivers", true),
             ("hw_tasks", "Inspect OS scheduled tasks and triggers", true),
             ("hw_battery", "Read battery health, wear level, and power state", true),
-            ("startup_entries", "Audit logon startup items and autorun entries", true),
             (
-                "proc_top",
-                "Inspect active processes, CPU time, and working set memory",
+                "shell_startup",
+                "Audit Run keys, StartupApproved state, and Startup folders",
                 true,
             ),
             (
-                "service_set_start_mode",
-                "Change service start mode with reversible snapshot",
+                "proc_list",
+                "Inspect running processes, CPU time, and working set memory",
+                true,
+            ),
+            (
+                "hw_service_control",
+                "Start, stop, or change the start mode of a service",
                 false,
             ),
         ],
         "net2rust" => &[
             ("sockets.ports", "List active TCP/UDP sockets and owning PIDs", true),
+            (
+                "sockets.proc-tcp",
+                "Summarize TCP/UDP connection state per process",
+                true,
+            ),
             ("sockets.routes", "Inspect IPv4/IPv6 routing table and gateways", true),
             (
-                "lan.ping-sweep",
-                "Probe LAN gateway and local subnet reachability",
+                "sockets.neighbors",
+                "Inspect the IPv4 ARP and IPv6 neighbor cache",
                 true,
             ),
             (
@@ -2164,33 +2175,42 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
                 "Inspect recent DNS resolution latency and NXDOMAIN responses",
                 true,
             ),
+            ("lan.connect-log", "Log LAN device connect and disconnect events", true),
             (
-                "sockets.close-tcp",
+                "sockets.ports.close",
                 "Close an established TCP socket (requires confirmation)",
                 false,
             ),
         ],
         "forensics2rust" => &[
             (
-                "posture.defender",
-                "Inspect Microsoft Defender & WSC security posture",
+                "posture.defender_status",
+                "Inspect Microsoft Defender status and preferences",
                 true,
             ),
             (
-                "evtx.system_errors",
-                "Query critical and error System/Application EVTX events",
+                "posture.security_center",
+                "Decode Security Center antivirus and firewall product state",
                 true,
             ),
             (
-                "crash.wer_reports",
-                "List Windows Error Reporting and minidump crash records",
+                "evtx.uptime",
+                "Analyze boot, shutdown, and unexpected restart events",
                 true,
             ),
+            (
+                "evtx.legacy",
+                "Query the Application, System, and Security event logs",
+                true,
+            ),
+            ("crash.wer", "Parse Windows Error Reporting crash records", true),
+            ("crash.bsod", "Analyze kernel crash minidumps", true),
             (
                 "artifacts.prefetch",
                 "Inspect recent application execution Prefetch timeline",
                 true,
             ),
+            ("artifacts.executed", "List evidence of executed programs", true),
         ],
         "fs2rust" => &[
             (
@@ -2208,7 +2228,10 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
                 "Summarize largest directories and storage growth",
                 true,
             ),
-            ("bulk_file_changer", "Batch-update file timestamps or attributes", false),
+            ("alternate_stream_view", "List NTFS alternate data streams", true),
+            ("disk_counters_view", "Read per-disk I/O counters", true),
+            ("app_read_write_counter", "Read per-application disk I/O counters", true),
+            ("bulk_file_time_apply", "Batch-update file timestamps", false),
         ],
         "winctl2rust" => &[
             (
@@ -2217,11 +2240,7 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
                 true,
             ),
             ("desktop_hotkeys", "Audit registered global desktop hotkeys", true),
-            (
-                "cmd_atnow_tasks",
-                "Schedule or manage local maintenance task entries",
-                false,
-            ),
+            ("cmd_atnow", "Schedule or manage local maintenance task entries", false),
         ],
         "chrome2rust" => &[
             (
@@ -2229,6 +2248,7 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
                 "Discover Chromium, Firefox, and Edge user profiles",
                 true,
             ),
+            ("chrome2rust_sniff", "Detect browser artifact formats", true),
             (
                 "chrome2rust_cache_list",
                 "List browser disk cache entries read-only",
@@ -2263,27 +2283,38 @@ fn synthetic_tools_for_suite(spec: &SuiteSpec) -> Vec<IndexedTool> {
                 "Preview ADB/Fastboot command plan without execution",
                 true,
             ),
+            (
+                "android2rust_presets",
+                "List built-in ADB, Fastboot, and offline inspection presets",
+                true,
+            ),
         ],
         "robocopy2rust" => &[
             (
-                "robocopy2rust_validate",
-                "Validate backup source/destination and 85+ Robocopy switches",
+                "robocopy2rust_environment",
+                "Detect the host OS and Robocopy availability",
+                true,
+            ),
+            ("robocopy2rust_presets", "List built-in Robocopy presets", true),
+            (
+                "robocopy2rust_build_command",
+                "Build and validate a Robocopy command line from a preset",
                 true,
             ),
             (
-                "robocopy2rust_execute",
+                "robocopy2rust_run",
                 "Execute Robocopy backup job with /L preview guardrail",
                 false,
             ),
         ],
         "mail2mail" => &[
             (
-                "mail2mail_system_info",
+                "mail2mail_info",
                 "Check Python & Outlook MAPI availability for mailbox migration",
                 true,
             ),
             (
-                "mail2mail_classify",
+                "mail2mail_sniff",
                 "Classify mailbox archive format from header magic",
                 true,
             ),
@@ -2354,17 +2385,18 @@ fn synthetic_target_mode(suite_id: &str, tool_name: &str, read_only: bool) -> Ta
     if !read_only {
         return TargetMode::LiveHost;
     }
+    // Mirrors `target_mode` in each suite's metadata.json for read-only tools.
     match (suite_id, tool_name) {
-        ("forensics2rust", "posture.defender") => TargetMode::LiveHost,
         ("forensics2rust", _) => TargetMode::Dual,
-        ("fs2rust", "drive_letter_view" | "disk_smart_view" | "folders_report") => TargetMode::Dual,
+        ("fs2rust", "disk_smart_view" | "folders_report" | "alternate_stream_view") => TargetMode::Dual,
         ("chrome2rust", _) => TargetMode::Dual,
         ("mail2rust", _) => TargetMode::Dual,
-        ("sys2rust", "startup_entries") => TargetMode::Dual,
+        ("sys2rust", "hw_tasks") => TargetMode::Dual,
         ("net2rust", "capture.dns") => TargetMode::Dual,
-        ("android2rust", "android2rust_dry_run") => TargetMode::Dual,
-        ("robocopy2rust", "robocopy2rust_validate") => TargetMode::Dual,
-        ("mail2mail", "mail2mail_classify") => TargetMode::Dual,
+        ("winctl2rust", "desktop_hotkeys") => TargetMode::Dual,
+        ("android2rust", "android2rust_dry_run" | "android2rust_presets") => TargetMode::Dual,
+        ("robocopy2rust", "robocopy2rust_presets" | "robocopy2rust_build_command") => TargetMode::Dual,
+        ("mail2mail", "mail2mail_sniff") => TargetMode::Dual,
         _ => TargetMode::LiveHost,
     }
 }
@@ -2376,7 +2408,7 @@ fn build_synthetic_rollback_snapshot(tool: &IndexedTool, args: &Value) -> guap_m
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&tool.tool_name);
     let lower = tool.tool_name.to_ascii_lowercase();
-    let irreversible = matches!(tool.tool_name.as_str(), "sockets.close-tcp" | "robocopy2rust_execute")
+    let irreversible = matches!(tool.tool_name.as_str(), "sockets.ports.close" | "robocopy2rust_run")
         || lower.contains("flash")
         || lower.contains("mirror");
     let before_state = json!({
@@ -2605,7 +2637,7 @@ mod tests {
         // Read-only gateway MUST block mutating tool!
         let err = cat
             .call_tool(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "confirm_destructive": true }),
                 ToolExecMode::ReadOnly,
             )
@@ -2615,7 +2647,7 @@ mod tests {
         // DryRunPreview succeeds on mutating tool
         let preview = cat
             .call_tool(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Spooler" }),
                 ToolExecMode::DryRunPreview,
             )
@@ -2792,7 +2824,7 @@ mod tests {
         let cat = SuiteCatalog::discover(CatalogConfig::offline());
         let preview = cat
             .call_tool(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Spooler", "confirm_destructive": true }),
                 ToolExecMode::DryRunPreview,
             )
@@ -3231,14 +3263,14 @@ for line in sys.stdin:
     fn rollback_tool_enforces_tier_restorable_flag_and_offline_contracts() {
         let cat = SuiteCatalog::discover(CatalogConfig::offline());
         let restorable_snap = guap_mcp::RollbackSnapshot::new(
-            "service_set_start_mode",
+            "hw_service_control",
             "Fax",
             json!({ "start_type": "Manual" }),
             "Restore Fax to Manual",
             true,
         );
         let non_restorable_snap = guap_mcp::RollbackSnapshot::non_restorable(
-            "sockets.close-tcp",
+            "sockets.ports.close",
             "127.0.0.1:8080",
             json!({ "pid": 4242 }),
             "Irreversible socket close",

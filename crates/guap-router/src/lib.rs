@@ -2756,7 +2756,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "guap_call_readonly",
-                    "arguments": { "tool": "sys2rust/service_set_start_mode" }
+                    "arguments": { "tool": "sys2rust/hw_service_control" }
                 }
             }))
             .unwrap();
@@ -2771,7 +2771,7 @@ mod tests {
                 "params": {
                     "name": "guap_stage_fix",
                     "arguments": {
-                        "tool": "sys2rust/service_set_start_mode",
+                        "tool": "sys2rust/hw_service_control",
                         "arguments": { "target": "Fax" },
                         "rationale": "Disable unused Fax service",
                         "rollback_hint": "Restore Fax service start mode to Manual"
@@ -2867,7 +2867,7 @@ mod tests {
         let router = Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap());
         let staged = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Concurrency test",
                 "Restore Manual",
@@ -2910,7 +2910,7 @@ mod tests {
             Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp_io.path().to_path_buf()), cat2, rb2).unwrap());
         let card2 = router2
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Receipt failure recovery test",
                 "Restore Manual",
@@ -2952,7 +2952,7 @@ mod tests {
 
         let c1 = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Reject test",
                 "None",
@@ -2972,7 +2972,7 @@ mod tests {
         // Card in 'executing' state cannot be rejected or approved
         let c2 = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Executing state test",
                 "None",
@@ -3013,7 +3013,7 @@ mod tests {
             .unwrap();
         let staged = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Chain test",
                 "Restore Manual",
@@ -3274,7 +3274,7 @@ mod tests {
                 "params": {
                     "name": "guap_stage_fix",
                     "arguments": {
-                        "tool": "sys2rust/service_set_start_mode",
+                        "tool": "sys2rust/hw_service_control",
                         "rationale": "dry run only",
                         "dry_run": true
                     }
@@ -3332,7 +3332,7 @@ mod tests {
 
         // 3. Rejection, job approval, and job disable/enable atomically record chained custody entries
         let card = router
-            .stage_fix("sys2rust/service_set_start_mode", &json!({}), "reject audit", "none")
+            .stage_fix("sys2rust/hw_service_control", &json!({}), "reject audit", "none")
             .unwrap();
         router.reject_card(&card.card_id, "auditor").unwrap();
         router
@@ -3439,7 +3439,7 @@ mod tests {
                 "params": {
                     "name": "guap_stage_fix",
                     "arguments": {
-                        "tool": "sys2rust/service_set_start_mode",
+                        "tool": "sys2rust/hw_service_control",
                         "rationale": "blocked offline"
                     }
                 }
@@ -3597,7 +3597,7 @@ mod tests {
         let stage_dry_err = stage_tool
             .execute(
                 &json!({
-                    "tool": "sys2rust/service_set_start_mode",
+                    "tool": "sys2rust/hw_service_control",
                     "arguments": 123,
                     "rationale": "bad args"
                 }),
@@ -3609,7 +3609,7 @@ mod tests {
         let stage_live_err = stage_tool
             .execute(
                 &json!({
-                    "tool": "sys2rust/service_set_start_mode",
+                    "tool": "sys2rust/hw_service_control",
                     "arguments": ["array"],
                     "rationale": "bad args"
                 }),
@@ -3627,7 +3627,7 @@ mod tests {
                 "params": {
                     "name": "guap_stage_fix",
                     "arguments": {
-                        "tool": "sys2rust/service_set_start_mode",
+                        "tool": "sys2rust/hw_service_control",
                         "arguments": null,
                         "rationale": "null arguments normalization"
                     }
@@ -3668,7 +3668,7 @@ mod tests {
         // 1. E2E stage_fix -> approve_card -> rollback_card(dry_run=true) -> rollback_card(dry_run=false) -> verify_custody_chain
         let staged = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Disable unused Fax service",
                 "Restore Fax start mode",
@@ -3773,7 +3773,7 @@ mod tests {
         // 2. Concurrent 4-thread rollback_card race: exactly 1 succeeds, 3 receive InvalidCardState
         let race_staged = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Spooler" }),
                 "Concurrency rollback test",
                 "Restore Spooler",
@@ -3811,7 +3811,7 @@ mod tests {
         // 3. Non-restorable card is rejected with RouterError::InvalidInput
         let irrev_staged = router
             .stage_fix(
-                "net2rust/sockets.close-tcp",
+                "net2rust/sockets.ports.close",
                 &json!({ "target": "127.0.0.1:8080" }),
                 "Close stale socket",
                 "Irreversible",
@@ -4194,7 +4194,7 @@ for line in sys.stdin:
         // 2. Approve -> InvalidCardState (-32602) on approve/reject -> Rollback -> InvalidCardState (-32602) on rollback
         let card_a = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Fax" }),
                 "Stage card A",
                 "Restore Fax",
@@ -4268,7 +4268,7 @@ for line in sys.stdin:
         // 3. Reject pending card -> InvalidCardState (-32602) on approve/reject/rollback
         let card_b = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Spooler" }),
                 "Stage card B",
                 "Restore Spooler",
@@ -4310,7 +4310,7 @@ for line in sys.stdin:
         // 4. TargetProfile::UsbForensics locks out router.approve_card and router.rollback_card (-32003) on both dry_run=true and dry_run=false
         let card_pending = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "Themes" }),
                 "Pending card for UsbForensics test",
                 "Restore Themes",
@@ -4318,7 +4318,7 @@ for line in sys.stdin:
             .unwrap();
         let card_executed = router
             .stage_fix(
-                "sys2rust/service_set_start_mode",
+                "sys2rust/hw_service_control",
                 &json!({ "target": "WSearch" }),
                 "Executed card for UsbForensics test",
                 "Restore WSearch",

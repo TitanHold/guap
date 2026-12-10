@@ -76,7 +76,10 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "defender_posture",
                 title: "Endpoint Antivirus & Security Center Posture",
                 suite_hint: "forensics2rust",
-                preferred_tools: &["forensics2rust/posture.defender", "forensics2rust/posture.wsc"],
+                preferred_tools: &[
+                    "forensics2rust/posture.defender_status",
+                    "forensics2rust/posture.security_center",
+                ],
                 fallback_query: "posture defender security",
                 row_limit: 8,
             },
@@ -108,7 +111,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "active_processes",
                 title: "Process CPU & Working Set Footprint",
                 suite_hint: "sys2rust",
-                preferred_tools: &["sys2rust/proc_top", "sys2rust/proc_list"],
+                preferred_tools: &["sys2rust/proc_list"],
                 fallback_query: "proc process cpu",
                 row_limit: 10,
             },
@@ -116,7 +119,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "startup_autoruns",
                 title: "Logon Autoruns & Scheduled Tasks",
                 suite_hint: "sys2rust",
-                preferred_tools: &["sys2rust/startup_entries", "sys2rust/hw_tasks"],
+                preferred_tools: &["sys2rust/shell_startup", "sys2rust/hw_tasks"],
                 fallback_query: "startup tasks autorun",
                 row_limit: 10,
             },
@@ -140,11 +143,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "crash_reports",
                 title: "WER Reports & Crash Minidumps",
                 suite_hint: "forensics2rust",
-                preferred_tools: &[
-                    "forensics2rust/crash.wer_reports",
-                    "forensics2rust/crash.wer",
-                    "forensics2rust/crash.minidump",
-                ],
+                preferred_tools: &["forensics2rust/crash.wer", "forensics2rust/crash.bsod"],
                 fallback_query: "crash wer minidump",
                 row_limit: 10,
             },
@@ -152,11 +151,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "system_evtx",
                 title: "System & Boot/Shutdown EVTX Timeline",
                 suite_hint: "forensics2rust",
-                preferred_tools: &[
-                    "forensics2rust/evtx.system_errors",
-                    "forensics2rust/evtx.uptime",
-                    "forensics2rust/evtx.legacy",
-                ],
+                preferred_tools: &["forensics2rust/evtx.uptime", "forensics2rust/evtx.legacy"],
                 fallback_query: "evtx uptime legacy error",
                 row_limit: 10,
             },
@@ -199,7 +194,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 preferred_tools: &[
                     "robocopy2rust/robocopy2rust_environment",
                     "robocopy2rust/robocopy2rust_presets",
-                    "robocopy2rust/robocopy2rust_validate",
+                    "robocopy2rust/robocopy2rust_build_command",
                 ],
                 fallback_query: "environment presets validate",
                 row_limit: 6,
@@ -216,7 +211,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "active_sockets",
                 title: "Listening & Established TCP/UDP Sockets",
                 suite_hint: "net2rust",
-                preferred_tools: &["net2rust/sockets.ports", "net2rust/sockets.tcp"],
+                preferred_tools: &["net2rust/sockets.ports", "net2rust/sockets.proc-tcp"],
                 fallback_query: "sockets ports tcp",
                 row_limit: 12,
             },
@@ -235,7 +230,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 preferred_tools: &[
                     "net2rust/capture.dns",
                     "net2rust/lan.connect-log",
-                    "net2rust/lan.ping-sweep",
+                    "net2rust/sockets.neighbors",
                 ],
                 fallback_query: "dns lan arp",
                 row_limit: 8,
@@ -260,7 +255,7 @@ pub const CORE_RUNBOOKS: &[RunbookSpec] = &[
                 step_id: "mail_readiness",
                 title: "PST & Mailbox Engine Readiness",
                 suite_hint: "mail2mail",
-                preferred_tools: &["mail2mail/mail2mail_system_info", "mail2rust/mail2rust_sniff"],
+                preferred_tools: &["mail2mail/mail2mail_info", "mail2rust/mail2rust_sniff"],
                 fallback_query: "system info pst",
                 row_limit: 6,
             },
@@ -690,7 +685,7 @@ fn build_step_call_args(catalog: &SuiteCatalog, tool_id: &str, row_limit: usize)
         args.insert("limit".to_string(), json!(row_limit));
     }
 
-    if tool_id.ends_with("/robocopy2rust_validate") || tool_id.ends_with("/robocopy2rust_build_command") {
+    if tool_id.ends_with("/robocopy2rust_build_command") {
         if props.is_empty() || props.contains_key("preset") {
             args.insert("preset".to_string(), json!("safe-backup"));
         }
@@ -916,6 +911,133 @@ mod tests {
 
     use super::*;
 
+    /// Suites whose metadata.json the tool-name checks below compare against.
+    /// chrome2rust is not in this list because its checkout is optional.
+    const METADATA_SUITES: &[&str] = &[
+        "sys2rust",
+        "fs2rust",
+        "net2rust",
+        "forensics2rust",
+        "winctl2rust",
+        "robocopy2rust",
+        "android2rust",
+        "mail2rust",
+        "mail2mail",
+    ];
+
+    /// Loads `<workspace>/../<suite>/metadata.json` as `tool id -> (read_only, target_mode)`.
+    /// Returns None when the sibling checkout is missing, unless
+    /// `GUAP_REQUIRE_SUITE_METADATA=1` is set (CI sets it), in which case it panics.
+    fn load_suite_metadata(suite: &str) -> Option<std::collections::HashMap<String, (bool, String)>> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(suite)
+            .join("metadata.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            assert!(
+                std::env::var("GUAP_REQUIRE_SUITE_METADATA").as_deref() != Ok("1"),
+                "GUAP_REQUIRE_SUITE_METADATA=1 but {} is missing",
+                path.display()
+            );
+            return None;
+        };
+        let meta: Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let tools = meta["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{}: no tools array", path.display()));
+        Some(
+            tools
+                .iter()
+                .map(|t| {
+                    let id = t["id"].as_str().or_else(|| t["name"].as_str()).unwrap_or_default();
+                    let read_only = t["readOnly"]
+                        .as_bool()
+                        .unwrap_or(!t["is_mutating"].as_bool().unwrap_or(false));
+                    let mode = t["target_mode"].as_str().unwrap_or("dual").to_string();
+                    (id.to_string(), (read_only, mode))
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn every_runbook_preferred_tool_exists_in_offline_catalog() {
+        let cat = SuiteCatalog::discover(CatalogConfig::offline());
+        let mut missing = Vec::new();
+        for spec in CORE_RUNBOOKS {
+            for step in spec.steps {
+                for tool in step.preferred_tools {
+                    if cat.resolve_tool(tool).is_err() {
+                        missing.push(format!("{}::{} -> {tool}", spec.id, step.step_id));
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "runbook tools missing from offline catalog: {missing:#?}"
+        );
+    }
+
+    #[test]
+    fn runbook_and_offline_catalog_tools_match_suite_metadata() {
+        let cat = SuiteCatalog::discover(CatalogConfig::offline());
+        let mut problems = Vec::new();
+        let mut checked_suites = 0;
+        for suite in METADATA_SUITES {
+            let Some(meta) = load_suite_metadata(suite) else {
+                eprintln!("skipping {suite}: sibling metadata.json not found");
+                continue;
+            };
+            checked_suites += 1;
+
+            for spec in CORE_RUNBOOKS {
+                for step in spec.steps {
+                    for tool in step.preferred_tools {
+                        if let Some(name) = tool.strip_prefix(&format!("{suite}/"))
+                            && !meta.contains_key(name)
+                        {
+                            problems.push(format!(
+                                "runbook {}::{} uses unknown tool {tool}",
+                                spec.id, step.step_id
+                            ));
+                        }
+                    }
+                }
+            }
+
+            for tool in cat.tools().iter().filter(|t| t.suite_id == *suite) {
+                let Some((read_only, mode)) = meta.get(&tool.tool_name) else {
+                    problems.push(format!("offline catalog lists unknown tool {}", tool.qualified_id));
+                    continue;
+                };
+                if *read_only != tool.read_only {
+                    problems.push(format!(
+                        "{}: offline catalog read_only={} but metadata says {read_only}",
+                        tool.qualified_id, tool.read_only
+                    ));
+                }
+                // Mutating synthetic tools are always live-host, so only read-only modes are compared.
+                let synthetic_mode = match tool.target_metadata.target_mode {
+                    guap_table::TargetMode::LiveHost => "live-host",
+                    guap_table::TargetMode::OfflineArtifact => "offline-artifact",
+                    guap_table::TargetMode::Dual => "dual",
+                };
+                if tool.read_only && mode != synthetic_mode {
+                    problems.push(format!(
+                        "{}: offline catalog target_mode={synthetic_mode} but metadata says {mode}",
+                        tool.qualified_id
+                    ));
+                }
+            }
+        }
+        assert!(
+            problems.is_empty(),
+            "tool names drifted from suite metadata: {problems:#?}"
+        );
+        eprintln!("checked runbook and offline catalog tools against {checked_suites} suite metadata files");
+    }
+
     #[test]
     fn executes_all_6_core_runbooks_offline_and_writes_merkle_custody_manifest() {
         let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
@@ -970,8 +1092,8 @@ mod tests {
         assert!(PathBuf::from(r1.exported_report_path.unwrap()).is_file());
         assert!(PathBuf::from(r2.exported_report_path.unwrap()).is_file());
 
-        // Valid schema arguments built for robocopy2rust_validate
-        let args = build_step_call_args(&cat, "robocopy2rust/robocopy2rust_validate", 6);
+        // Valid schema arguments built for robocopy2rust_build_command
+        let args = build_step_call_args(&cat, "robocopy2rust/robocopy2rust_build_command", 6);
         assert!(args.as_object().is_some_and(|m| !m.is_empty()));
     }
 }

@@ -415,7 +415,7 @@ mod tests {
 
         // 1. Reversible tool derives ReversibleSnapshot from preview rollback_snapshot, approves to Executed{can_undo:true}, and undoes to RolledBack
         let rev_staged = host
-            .stage_mutating_action("sys2rust/service_set_start_mode", r#"{"target":"Fax"}"#)
+            .stage_mutating_action("sys2rust/hw_service_control", r#"{"target":"Fax"}"#)
             .expect("stage reversible action");
         assert!(matches!(rev_staged.status, ApprovalStatus::Pending));
         assert!(matches!(
@@ -444,7 +444,7 @@ mod tests {
 
         // 2. Irreversible tool derives IrreversibleConfirmToken from preview rollback_snapshot, approves to Executed{can_undo:false}, and rejects undo
         let irrev_staged = host
-            .stage_mutating_action("net2rust/sockets.close-tcp", r#"{"target":"127.0.0.1:8080"}"#)
+            .stage_mutating_action("net2rust/sockets.ports.close", r#"{"target":"127.0.0.1:8080"}"#)
             .expect("stage irreversible action");
         assert_eq!(
             irrev_staged.rollback,
