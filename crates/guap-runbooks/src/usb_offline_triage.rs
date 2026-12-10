@@ -423,9 +423,19 @@ impl UsbOfflineTriageRunbook {
             .collect();
 
         let custody = self.custody_manifest.clone().ok_or_else(|| {
-            RunbookError::Io(std::io::Error::other(
-                "usb_offline_triage custody manifest was not generated",
-            ))
+            // Fail-closed refusals (unverified mount, write-separation violation) stop at
+            // `verify_mounts`; surface that step's reason instead of a generic I/O error.
+            match self.step_results.first() {
+                Some(step) if step.step_name == "verify_mounts" && !step.success => RunbookError::Refused(
+                    step.logs
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "evidence-root mount verification failed".to_string()),
+                ),
+                _ => RunbookError::Io(std::io::Error::other(
+                    "usb_offline_triage custody manifest was not generated",
+                )),
+            }
         })?;
 
         Ok(RunbookReport {

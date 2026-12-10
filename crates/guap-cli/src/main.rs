@@ -94,7 +94,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Search or browse the 326-tool federated GUAP catalog
+    /// Search or browse the 329-tool federated GUAP catalog
     Tools {
         /// Keyword search query
         #[arg(short, long)]
@@ -1594,7 +1594,12 @@ mod tests {
         .unwrap();
         assert!(run_cli(&bad_cli).is_err());
 
-        // 2. Execute Runbook #7 (usb_offline_triage) via CLI
+        // 2. Runbook #7 (usb_offline_triage) must fail closed: a temp dir is never a verified
+        // read-only (ro,noatime,nodev,noexec,nosuid) mount, so triage refuses to start and writes
+        // nothing. The verified-mount success path is covered in guap-runbooks with an injected
+        // mount table, so no production bypass is needed here.
+        let system_hive = evidence_root.join("Windows/System32/config/SYSTEM");
+        let system_before = fs::read(&system_hive).unwrap();
         let rb7_cli = Cli::try_parse_from([
             "guap",
             "--offline",
@@ -1610,8 +1615,26 @@ mod tests {
             "--json",
         ])
         .unwrap();
-        run_cli(&rb7_cli).unwrap();
-        assert!(valid_custody.join("CustodyManifest.json").is_file());
+        let refusal = run_cli(&rb7_cli).expect_err("unverified evidence mount must fail closed");
+        assert!(
+            refusal.to_string().contains("fail-closed"),
+            "unexpected refusal message: {refusal}"
+        );
+        assert!(!valid_custody.join("CustodyManifest.json").exists());
+        assert_eq!(fs::read(&system_hive).unwrap(), system_before);
+
+        // Stand in for a verified triage manifest so the custody chain steps below stay covered.
+        fs::create_dir_all(&valid_custody).unwrap();
+        let leaf = CustodyLeaf {
+            index: 0,
+            path: system_hive.display().to_string(),
+            size_bytes: system_before.len() as u64,
+            sha256: sha256_hex(&system_before),
+            sha512: sha512_hex(&system_before),
+        };
+        let triage_manifest =
+            try_build_custody_manifest(USB_OFFLINE_TRIAGE_RUNBOOK_ID, env!("CARGO_PKG_VERSION"), vec![leaf]).unwrap();
+        write_custody_manifest_json(&triage_manifest, &valid_custody.join("CustodyManifest.json")).unwrap();
 
         // 3. Chain a pre-boot baseline manifest to the post-boot triage manifest and verify
         let preboot_path = valid_custody.join("preboot.json");

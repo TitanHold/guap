@@ -1,6 +1,6 @@
 {
   "version": "0.1.0",
-  "description": "Pure-Rust single-machine offline AI & IT administration appliance federating 10 GUAP domain suites (326 MCP tools).",
+  "description": "Pure-Rust single-machine offline AI & IT administration appliance federating 10 GUAP domain suites (329 MCP tools).",
   "homepage": "https://guap.ca/guap/",
   "license": "Apache-2.0",
   "architecture": {

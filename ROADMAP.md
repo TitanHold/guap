@@ -9,7 +9,7 @@
 
 ## 1. Overview & Architectural Goals
 
-**GUAP** (*Generalized Utility & Administration Platform*) is a zero-daemon, single-machine, pure-Rust offline AI + IT/DFIR appliance. It federates **326 Model Context Protocol (MCP) tools** (`249` read-only + `77` policy-gated mutating) across **10 standalone domain suites**, paired with deterministic triage runbooks, a token-frugal 6-meta-tool (`~800`-token) lazy router, dry-run SQLite human Approval Cards, dual SHA-256 + SHA-512 Merkle chain-of-custody manifests, loopback-enforced local `llama-server` inference, and zero-GPU Win32 (`winsafe`) + cross-platform Iced (`0.14`) consoles.
+**GUAP** (*Generalized Utility & Administration Platform*) is a zero-daemon, single-machine, pure-Rust offline AI + IT/DFIR appliance. It federates **329 Model Context Protocol (MCP) tools** (`250` read-only + `79` policy-gated mutating) across **10 standalone domain suites**, paired with deterministic triage runbooks, a token-frugal 6-meta-tool (`~800`-token) lazy router, dry-run SQLite human Approval Cards, dual SHA-256 + SHA-512 Merkle chain-of-custody manifests, loopback-enforced local `llama-server` inference, and zero-GPU Win32 (`winsafe`) + cross-platform Iced (`0.14`) consoles.
 
 The roadmap extends GUAP to operate seamlessly across two deterministic operational profiles from a single unified codebase:
 
@@ -54,7 +54,7 @@ The roadmap extends GUAP to operate seamlessly across two deterministic operatio
 Designed for active workstations and servers undergoing triage or authorized maintenance:
 
 - **Volatile State & Native APIs:** Queries active TCP/UDP sockets, ETW trace sessions, running processes, loaded drivers, Windows Services / systemd units, and registry/system configuration via Win32/WMI/COM (Windows) and POSIX/procfs/sysfs (Linux/macOS).
-- **Deterministic Remediation & Compensating Rollback:** Executes `guap-runbooks` workflows. Mutating tools (`77`) execute a `dry_run` preview first and create a `pending` SQLite **Approval Card** (`guap approvals approve <card_id>`) before committing host state changes, while restorable `executed` cards support human-only compensating rollback (`guap approvals rollback <card_id> [--dry-run] [--json]` or Cockpit `1-Click Undo`).
+- **Deterministic Remediation & Compensating Rollback:** Executes `guap-runbooks` workflows. Mutating tools (`79`) execute a `dry_run` preview first and create a `pending` SQLite **Approval Card** (`guap approvals approve <card_id>`) before committing host state changes, while restorable `executed` cards support human-only compensating rollback (`guap approvals rollback <card_id> [--dry-run] [--json]` or Cockpit `1-Click Undo`).
 - **Offline AI Assistance:** Connects `guap-llm` exclusively to loopback addresses (`127.0.0.1`, `localhost`, `::1`) running a local `llama-server`.
 - **Graceful Degradation:** Falls back to unprivileged diagnostic checks when administrative elevation (UAC/root) is unavailable.
 
@@ -107,7 +107,7 @@ Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu
 
 ## 3. Cross-Suite Live-Host vs. Live-Boot-USB Capability Matrix
 
-GUAP federates **326 MCP tools** (`249` read-only + `77` mutating) across **10 domain suites**, verified by **`guap-kit`** (`5` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `396` checks, `56` R4 rules):
+GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 domain suites**, verified by **`guap-kit`** (`5` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `396` checks, `56` R4 rules):
 
 | Suite | MCP Tools | Read-Only | Mutating | `live-host` Mode | `usb-forensics` Mode (Planned) | Policy Refusal (`usb-forensics`) |
 | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -119,9 +119,9 @@ GUAP federates **326 MCP tools** (`249` read-only + `77` mutating) across **10 d
 | `net2rust` | 68 | 55 | 13 | Active Socket / Packet Capture | Offline PCAP / Net Config | `-32003` on Interface Mod |
 | `chrome2rust` | 29 | 27 | 2 | Running Profile Extraction | Offline SQLite History / Cache | `-32003` on Mutate |
 | `mail2rust` | 15 | 8 | 7 | Live MAPI / OST Telemetry | Offline PST / OST / Mbox | `-32003` on Mutate |
-| `mail2mail` | 5 | 3 | 2 | Relay Transport Inspection | EML / MSG Stream Analysis | `-32003` on Mutate |
+| `mail2mail` | 8 | 4 | 4 | Relay Transport Inspection | EML / MSG Stream Analysis | `-32003` on Mutate |
 | `android2rust` | 13 | 9 | 4 | Active ADB Stream Audit | Static Physical / Backup Audit | `-32003` on Mutate |
-| **Totals** | **326** | **249** | **77** | **Full System Access (Approval-Gated)** | **Read-Only Non-Destructive** | **Enforced `-32003`** |
+| **Totals** | **329** | **250** | **79** | **Full System Access (Approval-Gated)** | **Read-Only Non-Destructive** | **Enforced `-32003`** |
 
 > Note: Under `R4-BASELINE-CHROME`, `chrome2rust` offline user-supplied-key / Linux `"peanuts"` forensic decryption is retained without Windows DPAPI (`CryptUnprotectData`) or OS keyring extraction.
 
@@ -171,7 +171,7 @@ GUAP federates **326 MCP tools** (`249` read-only + `77` mutating) across **10 d
 - [x] Implement edge-case status reporting (`VOLUME_ENCRYPTED`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`).
 - [x] Extend `guap bundle create --profile usb-forensics` and `guap bundle verify` with `live-host.toml` / `usb-forensics.toml` profile layouts.
 - [ ] Update `guap-iced` and `guap-win32` to display active profile badges and `RO PASS` / `RW ALERT` mount indicators.
-- [ ] Add Tier-4 `guap-e2e` verification checks for catalog parity (`326` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
+- [ ] Add Tier-4 `guap-e2e` verification checks for catalog parity (`329` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
 
 ---
 
