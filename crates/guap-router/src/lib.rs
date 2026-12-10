@@ -81,6 +81,69 @@ pub enum RouterError {
 
     #[error("invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("safety refusal: approval card '{0}' is stale and was not executed: {1}")]
+    StaleCard(String, String),
+}
+
+/// Builds the approver identity recorded in receipts and the custody log (C22).
+///
+/// `label` names the approving surface or operator (for example `cli-operator`). It must be
+/// 1 to 64 characters of letters, digits, space, `-`, `_`, `.` or `@`, so a caller cannot
+/// forge the `(os-user=...)` suffix. The OS account comes from the process environment
+/// (`USERNAME` on Windows, `USER` elsewhere).
+///
+/// This is provenance, not authentication: GUAP is a single-user offline appliance, and anyone
+/// who can run it as that OS account can approve. It does make every approval attributable to
+/// the account that ran it, instead of a free-text string.
+pub fn attributed_actor(label: &str) -> Result<String, RouterError> {
+    let label = label.trim();
+    let valid = !label.is_empty()
+        && label.len() <= 64
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | ' '));
+    if !valid {
+        return Err(RouterError::InvalidInput(format!(
+            "approver label {label:?} must be 1-64 characters of letters, digits, space, '-', '_', '.' or '@'"
+        )));
+    }
+    let os_user = env::var("USERNAME")
+        .or_else(|_| env::var("USER"))
+        .ok()
+        .map(|u| {
+            u.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '\\'))
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    Ok(format!("{label} (os-user={os_user})"))
+}
+
+/// Drops fields that legitimately change between two previews of the same action
+/// (snapshot ids and capture timestamps), so a re-run preview can be compared with the
+/// one shown to the approver (C21).
+fn normalize_preview_for_compare(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| {
+                    let k = k.as_str();
+                    !(k == "snapshot_id"
+                        || k == "timestamp"
+                        || k == "elapsed_ms"
+                        || k == "duration_ms"
+                        || k.ends_with("_at")
+                        || k.ends_with("_at_utc"))
+                })
+                .map(|(k, v)| (k.clone(), normalize_preview_for_compare(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(normalize_preview_for_compare).collect()),
+        other => other.clone(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -576,6 +639,7 @@ impl RouterEngine {
                 "Approving remediation cards is disabled in UsbForensics mode.".to_string(),
             ));
         }
+        let actor = &attributed_actor(actor)?;
         // Atomically transition pending -> executing inside BEGIN IMMEDIATE so concurrent
         // threads or processes cannot double-execute the mutating downstream action.
         let mut card = {
@@ -604,6 +668,39 @@ impl RouterEngine {
         };
 
         let decided_at = Utc::now().to_rfc3339();
+
+        // C21: re-run the dry-run preview and refuse to execute if the target no longer
+        // matches what the approver saw when the card was staged.
+        let fresh_preview = self
+            .catalog
+            .call_tool(&card.tool_id, &card.arguments, ToolExecMode::DryRunPreview);
+        let stale_reason = match &fresh_preview {
+            Err(err) => Some(format!("re-running the dry-run preview failed: {err}")),
+            Ok(outcome)
+                if normalize_preview_for_compare(&outcome.payload)
+                    != normalize_preview_for_compare(&card.dry_run_preview) =>
+            {
+                Some("the dry-run preview changed since the card was staged; stage the fix again".to_string())
+            }
+            Ok(_) => None,
+        };
+        if let Some(reason) = stale_reason {
+            let stale_json = json!({
+                "error": reason,
+                "stale": true,
+                "fresh_preview": fresh_preview.as_ref().ok().map(|o| o.payload.clone()),
+                "checked_by": actor,
+            });
+            let stale_str = serde_json::to_string(&stale_json)?;
+            let conn = self.lock_conn();
+            conn.execute(
+                "UPDATE approval_cards SET status = 'stale', execution_result_json = ?1, decided_at = ?2
+                 WHERE card_id = ?3 AND status = 'executing'",
+                params![stale_str, decided_at, card.card_id],
+            )?;
+            return Err(RouterError::StaleCard(card.card_id, reason));
+        }
+
         let outcome_res = self
             .catalog
             .call_tool(&card.tool_id, &card.arguments, ToolExecMode::ApprovedMutating);
@@ -790,6 +887,7 @@ impl RouterEngine {
                 "Rolling back remediation cards is disabled in UsbForensics mode.".to_string(),
             ));
         }
+        let actor = &attributed_actor(actor)?;
 
         let existing = self.get_card(card_id)?;
         if existing.status != "executed" {
@@ -977,6 +1075,7 @@ impl RouterEngine {
     }
 
     pub fn reject_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
+        let actor = &attributed_actor(actor)?;
         let decided_at = Utc::now().to_rfc3339();
         let reject_note = json!({ "rejected_by": actor, "decided_at": decided_at });
         let reject_str = serde_json::to_string(&reject_note)?;
@@ -1192,6 +1291,7 @@ impl RouterEngine {
     }
 
     pub fn approve_job_profile_as(&self, profile_id: &str, actor: &str) -> Result<JobProfile, RouterError> {
+        let actor = &attributed_actor(actor)?;
         let profile_id = validate_profile_id(profile_id)?;
         let decided_at = Utc::now().to_rfc3339();
         let payload = serde_json::to_vec(&json!({
@@ -2728,6 +2828,100 @@ mod tests {
     use guap_catalog::CatalogConfig;
 
     use super::*;
+
+    fn offline_router(tmp: &Path) -> Arc<RouterEngine> {
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.to_path_buf()), cat, rb).unwrap())
+    }
+
+    #[test]
+    fn approve_card_refuses_when_preview_changed_since_staging() {
+        let tmp = tempfile::tempdir().unwrap();
+        let router = offline_router(tmp.path());
+        let card = router
+            .stage_fix(
+                "sys2rust/hw_service_control",
+                &json!({ "target": "Fax" }),
+                "test",
+                "restore",
+            )
+            .unwrap();
+
+        // Simulate the target changing after the approver saw the preview.
+        router
+            .lock_conn()
+            .execute(
+                "UPDATE approval_cards SET dry_run_preview_json = ?1 WHERE card_id = ?2",
+                params![
+                    r#"{"dry_run":true,"would_apply":true,"before_state":{"start_mode":"Disabled"}}"#,
+                    card.card_id
+                ],
+            )
+            .unwrap();
+
+        let err = router.approve_card(&card.card_id, "unit-test-operator").unwrap_err();
+        assert!(
+            matches!(err, RouterError::StaleCard(ref id, _) if id == &card.card_id),
+            "{err}"
+        );
+        let after = router.get_card(&card.card_id).unwrap();
+        assert_eq!(after.status, "stale");
+        assert_eq!(after.execution_result.as_ref().unwrap()["stale"], json!(true));
+        assert!(
+            !router
+                .receipts_dir()
+                .join(format!("{}.receipt.json", card.card_id))
+                .exists(),
+            "a stale card must not execute or write a receipt"
+        );
+        // A stale card cannot be approved again; it has to be staged afresh.
+        assert!(matches!(
+            router.approve_card(&card.card_id, "unit-test-operator"),
+            Err(RouterError::InvalidCardState(_, ref status)) if status == "stale"
+        ));
+    }
+
+    #[test]
+    fn approvals_record_validated_actor_with_os_account() {
+        for bad in ["", "   ", "op\nforged", "op (os-user=root)", &"x".repeat(65)] {
+            assert!(
+                matches!(attributed_actor(bad), Err(RouterError::InvalidInput(_))),
+                "label {bad:?} should be rejected"
+            );
+        }
+        let attributed = attributed_actor("cli-operator").unwrap();
+        assert!(attributed.starts_with("cli-operator (os-user="), "{attributed}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let router = offline_router(tmp.path());
+        let card = router
+            .stage_fix(
+                "sys2rust/hw_service_control",
+                &json!({ "target": "Fax" }),
+                "test",
+                "restore",
+            )
+            .unwrap();
+        assert!(matches!(
+            router.approve_card(&card.card_id, "bad\tlabel"),
+            Err(RouterError::InvalidInput(_))
+        ));
+        assert_eq!(router.get_card(&card.card_id).unwrap().status, "pending");
+
+        router.approve_card(&card.card_id, "cli-operator").unwrap();
+        let entries = router.list_custody_entries().unwrap();
+        assert!(
+            entries[0].actor.starts_with("cli-operator (os-user="),
+            "{}",
+            entries[0].actor
+        );
+        let receipt: Value = serde_json::from_slice(
+            &fs::read(router.receipts_dir().join(format!("{}.receipt.json", card.card_id))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["approved_by"], json!(entries[0].actor));
+    }
 
     #[test]
     fn router_exposes_compact_6_meta_tools_and_enforces_approval_card_lifecycle() {
