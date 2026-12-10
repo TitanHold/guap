@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/adpaolucci/guap/releases/download/v0.1.0/guap-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/TitanHold/guap/releases/download/v0.1.0/guap-x86_64-pc-windows-msvc.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
@@ -16,12 +16,12 @@
     "guap-iced.exe"
   ],
   "checkver": {
-    "github": "https://github.com/adpaolucci/guap"
+    "github": "https://github.com/TitanHold/guap"
   },
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/adpaolucci/guap/releases/download/v$version/guap-x86_64-pc-windows-msvc.zip"
+        "url": "https://github.com/TitanHold/guap/releases/download/v$version/guap-x86_64-pc-windows-msvc.zip"
       }
     }
   }

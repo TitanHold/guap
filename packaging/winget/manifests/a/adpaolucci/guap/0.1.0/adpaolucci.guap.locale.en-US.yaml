@@ -5,11 +5,11 @@ PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: adpaolucci
 PublisherUrl: https://github.com/adpaolucci
-PublisherSupportUrl: https://github.com/adpaolucci/guap/issues
+PublisherSupportUrl: https://github.com/TitanHold/guap/issues
 PackageName: GUAP
 PackageUrl: https://guap.ca/guap/
 License: Apache-2.0
-LicenseUrl: https://github.com/adpaolucci/guap/blob/main/LICENSE
+LicenseUrl: https://github.com/TitanHold/guap/blob/main/LICENSE
 Copyright: Copyright (c) 2026 Andrew D. Paolucci
 ShortDescription: Pure-Rust single-machine offline AI and IT administration appliance federating 10 domain suites (329 MCP tools) with deterministic runbooks, Approval Cards, and dual GUIs.
 Description: >-
@@ -29,7 +29,7 @@ Tags:
   - cli
   - gui
   - mcp
-ReleaseNotesUrl: https://github.com/adpaolucci/guap/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/TitanHold/guap/releases/tag/v0.1.0
 Documentations:
   - DocumentLabel: Project Hub & Documentation
     DocumentUrl: https://guap.ca/guap/

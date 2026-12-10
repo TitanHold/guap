@@ -8,4 +8,4 @@
 
 ## Reporting Vulnerabilities
 
-Report suspected security issues privately via GitHub Security Advisories on `https://github.com/adpaolucci/guap`.
+Report suspected security issues privately via GitHub Security Advisories on `https://github.com/TitanHold/guap`.

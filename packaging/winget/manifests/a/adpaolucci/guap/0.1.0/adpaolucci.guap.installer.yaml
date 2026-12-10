@@ -16,7 +16,7 @@ NestedInstallerFiles:
 ReleaseDate: 2026-11-27
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/adpaolucci/guap/releases/download/v0.1.0/guap-x86_64-pc-windows-msvc.zip
+    InstallerUrl: https://github.com/TitanHold/guap/releases/download/v0.1.0/guap-x86_64-pc-windows-msvc.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.9.0

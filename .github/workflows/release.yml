@@ -62,12 +62,12 @@ jobs:
         shell: bash
         run: |
           KIT_REV="$(tr -d '[:space:]' < .guap-kit-rev)"
-          if [[ ! "$KIT_REV" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Invalid .guap-kit-rev '$KIT_REV'. Expected 40-char lowercase commit SHA."
+          if [[ ! "$KIT_REV" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "::error::Invalid .guap-kit-rev '$KIT_REV'. Expected 40-char or 64-char lowercase commit SHA."
             exit 1
           fi
           rm -rf ../guap-kit
-          git init ../guap-kit
+          git init --object-format=sha256 ../guap-kit
           git -C ../guap-kit remote add origin https://github.com/adpaolucci/guap-kit.git
           git -C ../guap-kit fetch --depth 1 origin "$KIT_REV"
           git -C ../guap-kit checkout --detach FETCH_HEAD
