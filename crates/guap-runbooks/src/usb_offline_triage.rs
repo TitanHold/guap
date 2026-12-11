@@ -181,11 +181,10 @@ impl UsbOfflineTriageRunbook {
 
         let found_system = candidates.iter().find(|p| p.is_file());
         let Some(system_hive) = found_system else {
-            self.push_flag(EdgeCaseFlag::VolumeEncrypted);
+            self.push_flag(EdgeCaseFlag::SystemHiveMissing);
             logs.push(
-                "ERROR: SYSTEM hive not found at any expected path. GUAP does not test for encryption: an \
-                 encrypted volume, a non-Windows volume, or a wrong --evidence-root all look the same here. \
-                 The VOLUME_ENCRYPTED flag is set as a hint only."
+                "ERROR: SYSTEM hive not found at any expected path (missing hive, non-Windows volume, \
+                 encrypted volume, or wrong --evidence-root). Setting SYSTEM_HIVE_MISSING."
                     .to_string(),
             );
             return StepResult {
@@ -640,7 +639,7 @@ mod tests {
         assert!(results[2].success);
         assert!(results[4].success);
 
-        assert!(runbook.detected_flags.contains(&EdgeCaseFlag::VolumeEncrypted));
+        assert!(runbook.detected_flags.contains(&EdgeCaseFlag::SystemHiveMissing));
         assert!(runbook.detected_flags.contains(&EdgeCaseFlag::HibernationActive));
         assert!(!runbook.detected_flags.contains(&EdgeCaseFlag::LiveOnlySkipped));
 
