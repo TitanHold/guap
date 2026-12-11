@@ -34,6 +34,7 @@ guap-export = { path = "../guap-kit/crates/guap-export" }
 guap-gui-win32 = { path = "../guap-kit/crates/guap-gui-win32" }
 guap-gui-iced = { path = "../guap-kit/crates/guap-gui-iced" }
 guap-mcp = { path = "../guap-kit/crates/guap-mcp" }
+guap-volume = { path = "../guap-kit/crates/guap-volume" }
 
 # Offline-verified external crates from local Cargo cache
 anyhow = "1.0"

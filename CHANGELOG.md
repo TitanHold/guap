@@ -6,6 +6,7 @@ Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY
 ## [Unreleased]
 
 ### Added & Changed
+- **Runbook #7 Native Volume Verification on macOS and Windows (W05)**: `usb_offline_triage` now verifies the evidence root through `guap-kit`'s `guap-volume` on non-Linux hosts. macOS requires `ro,noatime,nodev,noexec,nosuid` from `statfs`; Windows requires `FILE_READ_ONLY_VOLUME` and a write-protected disk (`IOCTL_DISK_IS_WRITABLE`). A failed or unsupported probe fails closed, and Linux keeps the `/proc/mounts` check unchanged.
 - **Pre-Spawn Schema Validation & Error-Code Preservation (`guap-catalog`)**: Enforced `guap_mcp::validate_against_schema()` inside `SuiteCatalog::call_tool()` when `SuiteAvailability::Ready` (before bridge flag injection and before subprocess spawn), rejecting invalid arguments without launching a child binary while preserving downstream `-32003` (`POLICY_DENIED`) and `-32602` (`INVALID_PARAMS`) JSON-RPC error codes and enforcing conditional-write `-32003` precedence.
 - **Compensating Rollback & Tamper-Checked Custody (`guap-router`, `guap-catalog`, `guap-cli`)**:
   - Added `SuiteCatalog::rollback_tool()` invoking downstream JSON-RPC `guap/rollback` and `RouterEngine::rollback_card()` with strict `verify_custody_manifest_strict()` validation against `<card_id>.receipt.json` + `<card_id>.custody.json` prior to replay.
