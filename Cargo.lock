@@ -1415,6 +1415,7 @@ dependencies = [
  "guap-catalog",
  "guap-export",
  "guap-table",
+ "guap-volume",
  "serde",
  "serde_json",
  "tempfile",
@@ -1431,6 +1432,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "guap-volume"
+version = "0.1.0"
+dependencies = [
+ "guap-export",
+ "libc",
+ "windows",
 ]
 
 [[package]]

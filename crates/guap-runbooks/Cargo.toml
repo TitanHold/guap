@@ -16,6 +16,7 @@ description = "Six deterministic IT administration and triage runbooks with Guap
 guap-catalog.workspace = true
 guap-table.workspace = true
 guap-export.workspace = true
+guap-volume.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

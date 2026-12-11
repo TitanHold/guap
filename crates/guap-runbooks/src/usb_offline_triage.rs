@@ -9,6 +9,7 @@ use guap_export::custody::{
     write_custody_manifest_json,
 };
 use guap_table::target::{TargetContext, TargetProfile};
+use guap_volume::HostPlatform;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,27 +56,29 @@ impl UsbOfflineTriageRunbook {
 
     /// Executes offline triage steps only after strict mount verification succeeds.
     pub fn execute_all(&mut self) -> Vec<StepResult> {
-        let mount_table = fs::read_to_string("/proc/mounts").ok();
-        self.execute_all_with_mount_table_and_catalog(mount_table.as_deref(), None)
+        let observed = read_host_mount(&self.context.evidence_root);
+        self.execute_all_observed(observed, HostPlatform::current(), None)
     }
 
     /// Executes offline triage steps using `catalog` to invoke real suite parsers (`forensics2rust`, `chrome2rust`).
     pub fn execute_all_with_catalog(&mut self, catalog: &SuiteCatalog) -> Vec<StepResult> {
-        let mount_table = fs::read_to_string("/proc/mounts").ok();
-        self.execute_all_with_mount_table_and_catalog(mount_table.as_deref(), Some(catalog))
+        let observed = read_host_mount(&self.context.evidence_root);
+        self.execute_all_observed(observed, HostPlatform::current(), Some(catalog))
     }
 
     #[cfg(test)]
     fn execute_all_with_mount_table(&mut self, mount_table: Option<&str>) -> Vec<StepResult> {
-        self.execute_all_with_mount_table_and_catalog(mount_table, None)
+        let observed = HostMount::LinuxTable(mount_table.map(str::to_string));
+        self.execute_all_observed(observed, HostPlatform::Linux, None)
     }
 
-    fn execute_all_with_mount_table_and_catalog(
+    fn execute_all_observed(
         &mut self,
-        mount_table: Option<&str>,
+        observed: HostMount,
+        platform: HostPlatform,
         catalog: Option<&SuiteCatalog>,
     ) -> Vec<StepResult> {
-        let verify_mounts = self.verify_mounts_with_mount_table(mount_table);
+        let verify_mounts = self.verify_mounts_observed(observed, platform);
         if !verify_mounts.success {
             self.step_results = vec![verify_mounts.clone()];
             return self.step_results.clone();
@@ -94,11 +97,19 @@ impl UsbOfflineTriageRunbook {
 
     /// Step 1: Validate read-only mount posture and evidence/custody write separation.
     pub fn verify_mounts(&mut self) -> StepResult {
-        let mount_table = fs::read_to_string("/proc/mounts").ok();
-        self.verify_mounts_with_mount_table(mount_table.as_deref())
+        let observed = read_host_mount(&self.context.evidence_root);
+        self.verify_mounts_observed(observed, HostPlatform::current())
     }
 
+    #[cfg(test)]
     fn verify_mounts_with_mount_table(&mut self, mount_table: Option<&str>) -> StepResult {
+        let observed = HostMount::LinuxTable(mount_table.map(str::to_string));
+        self.verify_mounts_observed(observed, HostPlatform::Linux)
+    }
+
+    /// Applies the per-host evidence-root policy: Linux and macOS need `ro,noatime,nodev,noexec,nosuid`;
+    /// Windows needs a read-only volume on a write-protected disk (see `guap_volume`).
+    fn verify_mounts_observed(&mut self, observed: HostMount, platform: HostPlatform) -> StepResult {
         let mut logs = vec![format!(
             "Step 1: Validating read-only mounts for {}...",
             self.context.evidence_root.display()
@@ -129,36 +140,54 @@ impl UsbOfflineTriageRunbook {
             };
         }
 
-        let Some(mount_table) = mount_table else {
-            self.mount_verification = Some(unverified_mount_verification());
-            logs.push("ERROR: Cannot read /proc/mounts; evidence-root mount flags are unverified, so offline triage was not started.".to_string());
-            return StepResult {
-                step_name: "verify_mounts",
-                success: false,
-                logs,
-            };
+        let (detected_mount, platform) = match observed {
+            HostMount::LinuxTable(None) => {
+                self.mount_verification = Some(unverified_mount_verification());
+                logs.push("ERROR: Cannot read /proc/mounts; evidence-root mount flags are unverified, so offline triage was not started.".to_string());
+                return StepResult {
+                    step_name: "verify_mounts",
+                    success: false,
+                    logs,
+                };
+            }
+            HostMount::LinuxTable(Some(mount_table)) => {
+                let Some(detected) = probe_linux_mount_info_from_table(&self.context.evidence_root, &mount_table)
+                else {
+                    self.mount_verification = Some(unverified_mount_verification());
+                    logs.push(
+                        "ERROR: No mounted filesystem could be matched to the evidence root; offline triage was not started."
+                            .to_string(),
+                    );
+                    return StepResult {
+                        step_name: "verify_mounts",
+                        success: false,
+                        logs,
+                    };
+                };
+                (detected, HostPlatform::Linux)
+            }
+            HostMount::Native(Err(reason)) => {
+                self.mount_verification = Some(unverified_mount_verification());
+                logs.push(format!(
+                    "ERROR: Cannot verify the evidence-root volume ({reason}); offline triage was not started."
+                ));
+                return StepResult {
+                    step_name: "verify_mounts",
+                    success: false,
+                    logs,
+                };
+            }
+            HostMount::Native(Ok(detected)) => (detected, platform),
         };
 
-        let Some(detected_mount) = probe_linux_mount_info_from_table(&self.context.evidence_root, mount_table) else {
-            self.mount_verification = Some(unverified_mount_verification());
+        if platform == HostPlatform::Windows {
             logs.push(
-                "ERROR: No mounted filesystem could be matched to the evidence root; offline triage was not started."
+                "Windows has no noexec/nosuid/nodev mount flags; requiring a read-only volume on a write-protected disk instead."
                     .to_string(),
             );
-            return StepResult {
-                step_name: "verify_mounts",
-                success: false,
-                logs,
-            };
-        };
-
-        let required_flags = ["ro", "noatime", "nodev", "noexec", "nosuid"];
-        let missing_flags: Vec<&str> = required_flags
-            .iter()
-            .copied()
-            .filter(|required| !detected_mount.mount_flags.iter().any(|flag| flag == required))
-            .collect();
-        if !detected_mount.has_strict_forensic_flags() || !missing_flags.is_empty() {
+        }
+        let missing_flags = guap_volume::missing_required_flags(platform, &detected_mount);
+        if !guap_volume::is_strict_for(platform, &detected_mount) {
             logs.push(format!(
                 "ERROR: Evidence-root mount is not strictly verified; missing required flags: {}. Offline triage was not started.",
                 missing_flags.join(",")
@@ -599,6 +628,22 @@ fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     normalized
 }
 
+/// How the evidence-root mount was observed on this host.
+enum HostMount {
+    /// Linux: contents of `/proc/mounts` (`None` when it could not be read).
+    LinuxTable(Option<String>),
+    /// macOS and Windows: the native volume probe (`Err` fails closed, as on unsupported hosts).
+    Native(Result<MountVerification, String>),
+}
+
+fn read_host_mount(evidence_root: &Path) -> HostMount {
+    if cfg!(target_os = "linux") {
+        HostMount::LinuxTable(fs::read_to_string("/proc/mounts").ok())
+    } else {
+        HostMount::Native(guap_volume::probe_volume(evidence_root).map_err(|e| e.to_string()))
+    }
+}
+
 fn unverified_mount_verification() -> MountVerification {
     MountVerification {
         block_device: "unverified".to_string(),
@@ -850,5 +895,70 @@ mod tests {
 
         assert!(result.success);
         assert_eq!(runbook.mount_verification.as_ref().unwrap().block_device, "/dev/test");
+    }
+
+    fn native_runbook() -> (tempfile::TempDir, UsbOfflineTriageRunbook) {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_root).unwrap();
+        let runbook = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root,
+            custody_dir: tmp.path().join("custody"),
+            is_read_only_mount: true,
+            elevated_privileges: false,
+        });
+        (tmp, runbook)
+    }
+
+    fn native_mount(flags: &[&str], ro: bool) -> HostMount {
+        HostMount::Native(Ok(MountVerification {
+            block_device: "native-dev".to_string(),
+            fs_type: "native-fs".to_string(),
+            mount_flags: flags.iter().map(|f| (*f).to_string()).collect(),
+            is_read_only_verified: ro,
+        }))
+    }
+
+    #[test]
+    fn usb_offline_triage_accepts_windows_read_only_volume_on_write_protected_disk() {
+        let (_tmp, mut runbook) = native_runbook();
+        let result = runbook.verify_mounts_observed(
+            native_mount(&["ro", "disk-write-protected"], true),
+            HostPlatform::Windows,
+        );
+        assert!(result.success, "{:?}", result.logs);
+        assert!(result.logs.iter().any(|l| l.contains("no noexec/nosuid/nodev")));
+    }
+
+    #[test]
+    fn usb_offline_triage_refuses_windows_volume_without_disk_write_protection() {
+        let (_tmp, mut runbook) = native_runbook();
+        let result = runbook.verify_mounts_observed(native_mount(&["ro"], true), HostPlatform::Windows);
+        assert!(!result.success);
+        assert!(result.logs.iter().any(|l| l.contains("disk-write-protected")));
+    }
+
+    #[test]
+    fn usb_offline_triage_requires_all_five_flags_on_macos() {
+        let (_tmp, mut runbook) = native_runbook();
+        let partial = native_mount(&["ro", "noatime", "nodev", "noexec"], true);
+        let result = runbook.verify_mounts_observed(partial, HostPlatform::MacOs);
+        assert!(!result.success);
+        assert!(result.logs.iter().any(|l| l.contains("nosuid")));
+
+        let (_tmp2, mut runbook2) = native_runbook();
+        let full = native_mount(&["ro", "noatime", "nodev", "noexec", "nosuid"], true);
+        assert!(runbook2.verify_mounts_observed(full, HostPlatform::MacOs).success);
+    }
+
+    #[test]
+    fn usb_offline_triage_fails_closed_when_native_probe_errors() {
+        let (_tmp, mut runbook) = native_runbook();
+        let failed = HostMount::Native(Err("volume probe unsupported: test".to_string()));
+        let results = runbook.execute_all_observed(failed, HostPlatform::Other, None);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].success);
+        assert!(!runbook.mount_verification.as_ref().unwrap().is_read_only_verified);
     }
 }
