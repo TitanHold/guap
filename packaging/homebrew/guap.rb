@@ -1,5 +1,5 @@
 class Guap < Formula
-  desc "Pure-Rust single-machine offline AI and IT administration appliance federating 10 GUAP domain suites (326 MCP tools)"
+  desc "Pure-Rust single-machine offline AI and IT administration appliance federating 10 GUAP domain suites (329 MCP tools)"
   homepage "https://guap.ca/guap/"
   version "0.1.0"
   license "Apache-2.0"

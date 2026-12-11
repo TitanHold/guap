@@ -30,7 +30,7 @@ Architecture: ${ARCH}
 Maintainer: Andrew D. Paolucci <andrew@paolucci.ca>
 Homepage: https://guap.ca/guap/
 Description: Pure-Rust single-machine offline AI & IT administration appliance
- Unifies 10 GUAP domain suites (326 MCP tools) behind 6 deterministic runbooks,
+ Unifies 10 GUAP domain suites (329 MCP tools) behind 6 deterministic runbooks,
  a 6-meta-tool lazy MCP router, Approval Cards, Merkle custody receipts,
  loopback-only llama-server inference, and cross-platform Iced console.
 EOF
