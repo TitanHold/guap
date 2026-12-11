@@ -1,7 +1,7 @@
 # ==============================================================================
 # GUAP Active Host Triage & Remediation Profile
 # Path: packaging/profiles/live-host.toml
-# Target Engine: adpaolucci/guap
+# Target Engine: TitanHold/guap
 # ==============================================================================
 
 [profile]

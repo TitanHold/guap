@@ -5,6 +5,9 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+  schedule:
+    - cron: "10 8 * * 1"
 
 env:
   CARGO_TERM_COLOR: always
@@ -50,9 +53,9 @@ jobs:
       run: |
         # Runbook and offline-catalog tool names are checked against each suite's
         # metadata.json on main, so a rename in a suite repo fails this build.
-        for suite in sys2rust fs2rust net2rust forensics2rust winctl2rust robocopy2rust android2rust mail2rust mail2mail; do
+        for suite in sys2rust fs2rust net2rust forensics2rust winctl2rust robocopy2rust android2rust chrome2rust mail2rust mail2mail; do
           mkdir -p "../$suite"
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/adpaolucci/$suite/main/metadata.json" -o "../$suite/metadata.json"
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/TitanHold/$suite/main/metadata.json" -o "../$suite/metadata.json"
         done
 
     - name: Set up Rust

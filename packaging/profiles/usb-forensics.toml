@@ -1,7 +1,7 @@
 # ==============================================================================
 # GUAP Live-Boot-USB Non-Destructive DFIR Profile
 # Path: packaging/profiles/usb-forensics.toml
-# Target Engine: adpaolucci/guap
+# Target Engine: TitanHold/guap
 # ==============================================================================
 
 [profile]
