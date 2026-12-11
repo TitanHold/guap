@@ -1,7 +1,7 @@
 # GUAP — Generalized Utility & Administration Platform
 
 > [!WARNING]
-> **Status: Active Development — Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use.
+> **Status: Alpha — Active Development, Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
 **`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`329` MCP tools: `250` read-only + `79` mutating)** behind **7 deterministic IT triage runbooks (6 live-host + `usb_offline_triage`)**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
 
