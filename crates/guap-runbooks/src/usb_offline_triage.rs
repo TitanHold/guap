@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
-use guap_catalog::SuiteCatalog;
+use guap_catalog::{SuiteCatalog, ToolExecMode};
 use guap_export::custody::{
     CustodyLeaf, CustodyManifest, EdgeCaseFlag, MountVerification, sha256_hex, sha512_hex, try_build_custody_manifest,
     write_custody_manifest_json,
@@ -31,6 +32,7 @@ pub struct UsbOfflineTriageRunbook {
     pub mount_verification: Option<MountVerification>,
     pub custody_manifest: Option<CustodyManifest>,
     pub step_results: Vec<StepResult>,
+    pub parsed_payloads: BTreeMap<&'static str, Vec<Value>>,
 }
 
 impl UsbOfflineTriageRunbook {
@@ -41,6 +43,7 @@ impl UsbOfflineTriageRunbook {
             mount_verification: None,
             custody_manifest: None,
             step_results: Vec::new(),
+            parsed_payloads: BTreeMap::new(),
         }
     }
 
@@ -53,10 +56,25 @@ impl UsbOfflineTriageRunbook {
     /// Executes offline triage steps only after strict mount verification succeeds.
     pub fn execute_all(&mut self) -> Vec<StepResult> {
         let mount_table = fs::read_to_string("/proc/mounts").ok();
-        self.execute_all_with_mount_table(mount_table.as_deref())
+        self.execute_all_with_mount_table_and_catalog(mount_table.as_deref(), None)
     }
 
+    /// Executes offline triage steps using `catalog` to invoke real suite parsers (`forensics2rust`, `chrome2rust`).
+    pub fn execute_all_with_catalog(&mut self, catalog: &SuiteCatalog) -> Vec<StepResult> {
+        let mount_table = fs::read_to_string("/proc/mounts").ok();
+        self.execute_all_with_mount_table_and_catalog(mount_table.as_deref(), Some(catalog))
+    }
+
+    #[cfg(test)]
     fn execute_all_with_mount_table(&mut self, mount_table: Option<&str>) -> Vec<StepResult> {
+        self.execute_all_with_mount_table_and_catalog(mount_table, None)
+    }
+
+    fn execute_all_with_mount_table_and_catalog(
+        &mut self,
+        mount_table: Option<&str>,
+        catalog: Option<&SuiteCatalog>,
+    ) -> Vec<StepResult> {
         let verify_mounts = self.verify_mounts_with_mount_table(mount_table);
         if !verify_mounts.success {
             self.step_results = vec![verify_mounts.clone()];
@@ -65,9 +83,9 @@ impl UsbOfflineTriageRunbook {
 
         let results = vec![
             verify_mounts,
-            self.parse_sys_hives(),
-            self.audit_event_logs(),
-            self.extract_browser(),
+            self.parse_sys_hives_with_catalog(catalog),
+            self.audit_event_logs_with_catalog(catalog),
+            self.extract_browser_with_catalog(catalog),
             self.generate_manifest(),
         ];
         self.step_results = results.clone();
@@ -168,9 +186,12 @@ impl UsbOfflineTriageRunbook {
         }
     }
 
-    /// Step 2: Check that the offline SYSTEM / SOFTWARE / SAM / SECURITY hive files exist and record
-    /// their sizes. This step does not parse the hives; use forensics2rust `hive.*` tools for that.
+    /// Step 2: Locate offline SYSTEM / SOFTWARE / SAM / SECURITY hives and parse via `forensics2rust/hive.offline` when available.
     pub fn parse_sys_hives(&mut self) -> StepResult {
+        self.parse_sys_hives_with_catalog(None)
+    }
+
+    fn parse_sys_hives_with_catalog(&mut self, catalog: Option<&SuiteCatalog>) -> StepResult {
         let candidates = [
             self.context.evidence_root.join("Windows/System32/config/SYSTEM"),
             self.context.evidence_root.join("Windows/System32/config/system"),
@@ -211,6 +232,11 @@ impl UsbOfflineTriageRunbook {
             }
         }
 
+        if let Some(cat) = catalog {
+            let args = json!({ "source": system_hive.to_string_lossy() });
+            self.invoke_parser_tool(cat, "parse_sys_hives", "forensics2rust/hive.offline", &args, &mut logs);
+        }
+
         StepResult {
             step_name: "parse_sys_hives",
             success: true,
@@ -218,8 +244,12 @@ impl UsbOfflineTriageRunbook {
         }
     }
 
-    /// Step 3: Audit offline EVTX event logs and detect active hibernation (`hiberfil.sys`).
+    /// Step 3: Audit offline EVTX event logs via `forensics2rust/evtx.all` and detect active hibernation (`hiberfil.sys`).
     pub fn audit_event_logs(&mut self) -> StepResult {
+        self.audit_event_logs_with_catalog(None)
+    }
+
+    fn audit_event_logs_with_catalog(&mut self, catalog: Option<&SuiteCatalog>) -> StepResult {
         let mut logs = vec!["Step 3: Auditing Event Logs & Hiberfil state...".to_string()];
 
         let hiber_candidates = [
@@ -253,6 +283,13 @@ impl UsbOfflineTriageRunbook {
             evtx_dir.display()
         ));
 
+        if evtx_count > 0
+            && let Some(cat) = catalog
+        {
+            let args = json!({ "source": evtx_dir.to_string_lossy() });
+            self.invoke_parser_tool(cat, "audit_event_logs", "forensics2rust/evtx.all", &args, &mut logs);
+        }
+
         StepResult {
             step_name: "audit_event_logs",
             success: true,
@@ -260,8 +297,12 @@ impl UsbOfflineTriageRunbook {
         }
     }
 
-    /// Step 4: Inspect offline Chromium/Edge/Firefox browser SQLite stores read-only.
+    /// Step 4: Inspect offline Chromium/Edge/Firefox browser SQLite stores via `chrome2rust/chrome2rust_unified_history`.
     pub fn extract_browser(&mut self) -> StepResult {
+        self.extract_browser_with_catalog(None)
+    }
+
+    fn extract_browser_with_catalog(&mut self, catalog: Option<&SuiteCatalog>) -> StepResult {
         let mut logs = vec!["Step 4: Extracting browser forensic artifacts...".to_string()];
         let mut artifacts_found = 0usize;
 
@@ -282,6 +323,16 @@ impl UsbOfflineTriageRunbook {
                     if db.is_file() {
                         artifacts_found += 1;
                         logs.push(format!("Indexed offline browser artifact: {}", db.display()));
+                        if let Some(cat) = catalog {
+                            let args = json!({ "path": db.to_string_lossy() });
+                            self.invoke_parser_tool(
+                                cat,
+                                "extract_browser",
+                                "chrome2rust/chrome2rust_unified_history",
+                                &args,
+                                &mut logs,
+                            );
+                        }
                     }
                 }
             }
@@ -399,6 +450,30 @@ impl UsbOfflineTriageRunbook {
         }
     }
 
+    fn invoke_parser_tool(
+        &mut self,
+        catalog: &SuiteCatalog,
+        step_name: &'static str,
+        tool_id: &str,
+        args: &Value,
+        logs: &mut Vec<String>,
+    ) {
+        if catalog.resolve_tool(tool_id).is_err() {
+            logs.push(format!("Parser tool '{tool_id}' not registered in catalog; skipped."));
+            return;
+        }
+        match catalog.call_tool(tool_id, args, ToolExecMode::ReadOnly) {
+            Ok(outcome) => {
+                let tag = if outcome.simulated { "simulated" } else { "live" };
+                logs.push(format!("Parsed via {} ({tag})", outcome.qualified_id));
+                self.parsed_payloads.entry(step_name).or_default().push(outcome.payload);
+            }
+            Err(err) => {
+                logs.push(format!("Parser '{tool_id}' degraded: {err}"));
+            }
+        }
+    }
+
     /// Converts executed results into a standard [`RunbookReport`] for CLI/Router export and custody logging.
     pub fn to_runbook_report(
         &self,
@@ -412,7 +487,10 @@ impl UsbOfflineTriageRunbook {
             .step_results
             .iter()
             .map(|step| {
-                let highlights: Vec<Value> = step.logs.iter().map(|line| json!({ "log": line })).collect();
+                let mut highlights: Vec<Value> = step.logs.iter().map(|line| json!({ "log": line })).collect();
+                if let Some(payloads) = self.parsed_payloads.get(step.step_name) {
+                    highlights.extend(payloads.iter().cloned());
+                }
                 StepFinding {
                     step_id: step.step_name.to_string(),
                     title: step.step_name.to_string(),

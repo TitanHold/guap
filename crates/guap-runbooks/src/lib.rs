@@ -557,7 +557,7 @@ impl RunbookEngine {
     ) -> Result<RunbookReport, RunbookError> {
         let started = Instant::now();
         let mut runbook = UsbOfflineTriageRunbook::new(context);
-        let _ = runbook.execute_all();
+        let _ = runbook.execute_all_with_catalog(&self.catalog);
         let total_duration_ms = started.elapsed().as_millis() as u64;
 
         let mut exported_report_path = None;
