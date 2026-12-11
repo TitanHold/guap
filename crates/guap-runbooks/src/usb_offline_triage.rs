@@ -65,6 +65,7 @@ impl UsbOfflineTriageRunbook {
         self.execute_all_with_mount_table_and_catalog(mount_table.as_deref(), Some(catalog))
     }
 
+    #[cfg(test)]
     fn execute_all_with_mount_table(&mut self, mount_table: Option<&str>) -> Vec<StepResult> {
         self.execute_all_with_mount_table_and_catalog(mount_table, None)
     }
