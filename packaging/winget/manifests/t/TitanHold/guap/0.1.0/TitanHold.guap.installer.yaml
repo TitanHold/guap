@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
 
-PackageIdentifier: adpaolucci.guap
+PackageIdentifier: TitanHold.guap
 PackageVersion: 0.1.0
 InstallerType: zip
 NestedInstallerType: portable

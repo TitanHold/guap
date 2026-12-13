@@ -668,8 +668,14 @@ fn bound_payload(payload: &Value, max_rows: usize, max_bytes: usize) -> Value {
 // 6 Compact Flagship Meta-Tools
 // ============================================================================
 
+fn require_meta_router(router: &Option<Arc<RouterEngine>>) -> Result<&Arc<RouterEngine>, McpToolError> {
+    router
+        .as_ref()
+        .ok_or_else(|| McpToolError::ExecutionFailed("router engine is not initialized".to_string()))
+}
+
 struct HostSummaryMetaTool {
-    router: Arc<RouterEngine>,
+    router: Option<Arc<RouterEngine>>,
 }
 
 impl ActionCommand for HostSummaryMetaTool {
@@ -693,14 +699,14 @@ impl ActionCommand for HostSummaryMetaTool {
     }
 
     fn execute(&self, _args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
-        self.router
+        require_meta_router(&self.router)?
             .host_summary()
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))
     }
 }
 
 struct RunRunbookMetaTool {
-    router: Arc<RouterEngine>,
+    router: Option<Arc<RouterEngine>>,
 }
 
 impl ActionCommand for RunRunbookMetaTool {
@@ -745,14 +751,14 @@ impl ActionCommand for RunRunbookMetaTool {
             return Ok(json!({ "dry_run": true, "would_run_runbook": rb_id }));
         }
         let persist = args.get("persist_report").and_then(Value::as_bool).unwrap_or(true);
-        self.router
+        require_meta_router(&self.router)?
             .run_runbook(rb_id, persist)
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))
     }
 }
 
 struct FindToolsMetaTool {
-    router: Arc<RouterEngine>,
+    router: Option<Arc<RouterEngine>>,
 }
 
 impl ActionCommand for FindToolsMetaTool {
@@ -784,6 +790,7 @@ impl ActionCommand for FindToolsMetaTool {
     }
 
     fn execute(&self, args: &Value, _dry_run: bool) -> Result<Value, McpToolError> {
+        let router = require_meta_router(&self.router)?;
         let query = args
             .get("query")
             .and_then(Value::as_str)
@@ -793,12 +800,12 @@ impl ActionCommand for FindToolsMetaTool {
         let ro_only = args.get("read_only_only").and_then(Value::as_bool).unwrap_or(false);
         let available_only = args.get("available_only").and_then(Value::as_bool).unwrap_or(false);
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
-        Ok(self.router.find_tools_for_profile(
+        Ok(router.find_tools_for_profile(
             query,
             domain,
             suite,
             ro_only,
-            self.router.target_profile(),
+            router.target_profile(),
             available_only,
             limit,
         ))
@@ -806,7 +813,7 @@ impl ActionCommand for FindToolsMetaTool {
 }
 
 struct CallReadonlyMetaTool {
-    router: Arc<RouterEngine>,
+    router: Option<Arc<RouterEngine>>,
 }
 
 impl ActionCommand for CallReadonlyMetaTool {
@@ -835,13 +842,13 @@ impl ActionCommand for CallReadonlyMetaTool {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        let router = require_meta_router(&self.router)?;
         let tool = args
             .get("tool")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing string 'tool'".to_string()))?;
         if dry_run {
-            let resolved = self
-                .router
+            let resolved = router
                 .catalog
                 .resolve_tool(tool)
                 .map_err(|e| McpToolError::NotFound(e.to_string()))?;
@@ -855,7 +862,7 @@ impl ActionCommand for CallReadonlyMetaTool {
         }
         let sub_args = args.get("arguments").unwrap_or(&Value::Null);
         let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(25) as usize;
-        self.router
+        router
             .call_readonly(tool, sub_args, max_rows, 12_000)
             .map_err(|e| match e {
                 RouterError::Catalog(CatalogError::MutatingBlocked(msg)) => McpToolError::PolicyDenied(msg),
@@ -873,7 +880,7 @@ impl ActionCommand for CallReadonlyMetaTool {
 }
 
 struct StageFixMetaTool {
-    router: Arc<RouterEngine>,
+    router: Option<Arc<RouterEngine>>,
 }
 
 impl ActionCommand for StageFixMetaTool {
@@ -904,7 +911,8 @@ impl ActionCommand for StageFixMetaTool {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
-        if self.router.target_profile() == TargetProfile::UsbForensics {
+        let router = require_meta_router(&self.router)?;
+        if router.target_profile() == TargetProfile::UsbForensics {
             return Err(McpToolError::PolicyDenied(
                 "SAFETY REFUSAL: Execution of 'guap_stage_fix' is disabled in UsbForensics mode.".to_string(),
             ));
@@ -924,8 +932,7 @@ impl ActionCommand for StageFixMetaTool {
         };
 
         if dry_run {
-            let preview = self
-                .router
+            let preview = router
                 .catalog
                 .call_tool(tool, &sub_args, ToolExecMode::DryRunPreview)
                 .map_err(|e| match e {
@@ -947,8 +954,7 @@ impl ActionCommand for StageFixMetaTool {
             }));
         }
 
-        let card = self
-            .router
+        let card = router
             .stage_fix(tool, &sub_args, rationale, rollback_hint)
             .map_err(|e| match e {
                 RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
@@ -973,7 +979,7 @@ impl ActionCommand for StageFixMetaTool {
 }
 
 struct ManageScheduleMetaTool {
-    router: Arc<RouterEngine>,
+    router: Option<Arc<RouterEngine>>,
 }
 
 impl ActionCommand for ManageScheduleMetaTool {
@@ -1007,7 +1013,8 @@ impl ActionCommand for ManageScheduleMetaTool {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
-        if self.router.target_profile() == TargetProfile::UsbForensics {
+        let router = require_meta_router(&self.router)?;
+        if router.target_profile() == TargetProfile::UsbForensics {
             return Err(McpToolError::PolicyDenied(
                 "SAFETY REFUSAL: Execution of 'guap_manage_schedule' is disabled in UsbForensics mode.".to_string(),
             ));
@@ -1015,8 +1022,7 @@ impl ActionCommand for ManageScheduleMetaTool {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
         match action {
             "list" => {
-                let profiles = self
-                    .router
+                let profiles = router
                     .list_job_profiles()
                     .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))?;
                 Ok(json!({ "profiles": profiles }))
@@ -1027,8 +1033,7 @@ impl ActionCommand for ManageScheduleMetaTool {
                     .and_then(Value::as_str)
                     .ok_or_else(|| McpToolError::InvalidParams("missing 'profile_id'".to_string()))?;
                 let id = validate_profile_id(id).map_err(|e| McpToolError::InvalidParams(e.to_string()))?;
-                let profile = self
-                    .router
+                let profile = router
                     .get_job_profile(id)
                     .map_err(|e| McpToolError::NotFound(e.to_string()))?;
                 Ok(json!({ "profile": profile }))
@@ -1049,7 +1054,7 @@ impl ActionCommand for ManageScheduleMetaTool {
                     return Err(McpToolError::InvalidParams(format!("unknown runbook_id '{rb}'")));
                 }
                 if dry_run {
-                    if let Ok(existing) = self.router.get_job_profile(id)
+                    if let Ok(existing) = router.get_job_profile(id)
                         && existing.approved
                     {
                         return Err(McpToolError::PolicyDenied(format!(
@@ -1068,8 +1073,7 @@ impl ActionCommand for ManageScheduleMetaTool {
                         }
                     }));
                 }
-                let staged = self
-                    .router
+                let staged = router
                     .stage_job_profile(
                         id,
                         name,
@@ -1202,6 +1206,11 @@ impl ActionCommand for RejectCardGuiAction {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        if self.router.target_profile() == TargetProfile::UsbForensics {
+            return Err(McpToolError::PolicyDenied(
+                "Rejecting remediation cards is disabled in UsbForensics mode.".into(),
+            ));
+        }
         let card_id = args
             .get("card_id")
             .and_then(Value::as_str)

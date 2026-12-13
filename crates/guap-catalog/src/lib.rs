@@ -161,7 +161,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: Some("mail2mcp.py"),
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
-        expected_tools_hint: 5,
+        expected_tools_hint: 8,
     },
 ];
 
@@ -499,10 +499,48 @@ fn locate_portable_in_dir(
     None
 }
 
+fn select_profile_binary(debug_bin: PathBuf, release_bin: PathBuf, prefer_release: bool) -> Option<PathBuf> {
+    match (debug_bin.is_file(), release_bin.is_file()) {
+        (true, true) => {
+            if prefer_release || file_mtime(&release_bin) > file_mtime(&debug_bin) {
+                Some(release_bin)
+            } else {
+                Some(debug_bin)
+            }
+        }
+        (true, false) => Some(debug_bin),
+        (false, true) => Some(release_bin),
+        (false, false) => None,
+    }
+}
+
+fn configured_build_target() -> Option<String> {
+    env::var("GUAP_TARGET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env::var("CARGO_BUILD_TARGET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
 fn locate_suite_mcp_binary(
     workspace_root: Option<&Path>,
     spec: &SuiteSpec,
     prefer_release: bool,
+) -> Option<McpLaunchSpec> {
+    let target_triple = configured_build_target();
+    locate_suite_mcp_binary_with_target(workspace_root, spec, prefer_release, target_triple.as_deref())
+}
+
+fn locate_suite_mcp_binary_with_target(
+    workspace_root: Option<&Path>,
+    spec: &SuiteSpec,
+    prefer_release: bool,
+    target_triple: Option<&str>,
 ) -> Option<McpLaunchSpec> {
     let bin_file = exe_filename(spec.mcp_bin);
     let prefix_args: Vec<String> = spec.mcp_prefix_args.iter().map(|s| (*s).to_string()).collect();
@@ -527,20 +565,24 @@ fn locate_suite_mcp_binary(
 
         for dir_name in repo_dir_candidates(spec) {
             let repo_path = root.join(dir_name);
-            let debug_bin = repo_path.join("target").join("debug").join(&bin_file);
-            let release_bin = repo_path.join("target").join("release").join(&bin_file);
-            let chosen = match (debug_bin.is_file(), release_bin.is_file()) {
-                (true, true) => {
-                    if prefer_release || file_mtime(&release_bin) > file_mtime(&debug_bin) {
-                        Some(release_bin)
-                    } else {
-                        Some(debug_bin)
-                    }
-                }
-                (true, false) => Some(debug_bin),
-                (false, true) => Some(release_bin),
-                (false, false) => None,
-            };
+            let target_chosen = target_triple
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .and_then(|target| {
+                    let target_dir = repo_path.join("target").join(target);
+                    select_profile_binary(
+                        target_dir.join("debug").join(&bin_file),
+                        target_dir.join("release").join(&bin_file),
+                        prefer_release,
+                    )
+                });
+            let chosen = target_chosen.or_else(|| {
+                select_profile_binary(
+                    repo_path.join("target").join("debug").join(&bin_file),
+                    repo_path.join("target").join("release").join(&bin_file),
+                    prefer_release,
+                )
+            });
             if let Some(program) = chosen {
                 return Some(McpLaunchSpec { program, prefix_args });
             }

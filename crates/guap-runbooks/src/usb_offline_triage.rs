@@ -457,6 +457,11 @@ impl UsbOfflineTriageRunbook {
             if let Err(err) = write_custody_manifest_json(&manifest, &manifest_path) {
                 write_error = Some(format!("failed writing CustodyManifest.json: {err}"));
             } else {
+                if let Ok(raw) = fs::read_to_string(&manifest_path)
+                    && let Ok(reloaded) = serde_json::from_str::<CustodyManifest>(&raw)
+                {
+                    manifest = reloaded;
+                }
                 logs.push(format!("Wrote CustodyManifest to {}", manifest_path.display()));
             }
         }

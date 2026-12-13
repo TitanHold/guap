@@ -947,7 +947,7 @@ fn find_tools_available_only_schema_meta_budget_and_invalid_arguments_map_to_326
 
     // 3. InvalidArguments in CallReadonlyMetaTool and StageFixMetaTool map to McpToolError::InvalidParams (-32602)
     let ro_tool = CallReadonlyMetaTool {
-        router: Arc::clone(&router),
+        router: Some(Arc::clone(&router)),
     };
     let ro_err = ro_tool
         .execute(
@@ -958,7 +958,7 @@ fn find_tools_available_only_schema_meta_budget_and_invalid_arguments_map_to_326
     assert!(matches!(ro_err, McpToolError::InvalidParams(_)));
 
     let stage_tool = StageFixMetaTool {
-        router: Arc::clone(&router),
+        router: Some(Arc::clone(&router)),
     };
     let stage_dry_err = stage_tool
         .execute(
@@ -1788,4 +1788,132 @@ fn router_engine_new_refuses_state_dir_inside_protected_roots() {
     let mut ok_cfg = RouterConfig::ephemeral(custody_root.join("state"));
     ok_cfg.protected_roots = vec![evidence_root];
     assert!(RouterEngine::new(ok_cfg, catalog, runbooks).is_ok());
+}
+
+#[test]
+fn usb_forensics_denies_reject_card_and_job_approval_enable_and_validates_actor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+    let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+
+    // 1. Stage a pending card and an unapproved job profile in LiveHost mode
+    let live_router = Arc::new(
+        RouterEngine::new(
+            RouterConfig {
+                state_dir: state_dir.clone(),
+                in_memory_db: false,
+                ..RouterConfig::default()
+            },
+            Arc::clone(&cat),
+            Arc::clone(&rb),
+        )
+        .unwrap(),
+    );
+    let pending_card = live_router
+        .stage_fix(
+            "sys2rust/hw_service_control",
+            &json!({ "target": "Fax" }),
+            "UsbForensics reject test",
+            "Restore Fax",
+        )
+        .unwrap();
+    live_router
+        .stage_job_profile(
+            "usb_blocked_job",
+            "USB Blocked Job",
+            "DAILY 02:00",
+            vec![JobProfileStep {
+                kind: "runbook".to_string(),
+                target: "health_and_security_posture".to_string(),
+                arguments: json!({}),
+            }],
+        )
+        .unwrap();
+
+    // 2. Under UsbForensics, reject_card, approve_job_profile*, set_job_profile_enabled, and RejectCardGuiAction all deny with PolicyDenied (-32003)
+    let usb_router = Arc::new(
+        RouterEngine::new(
+            RouterConfig {
+                state_dir,
+                in_memory_db: false,
+                target_profile: TargetProfile::UsbForensics,
+                ..RouterConfig::default()
+            },
+            cat,
+            rb,
+        )
+        .unwrap(),
+    );
+
+    assert!(matches!(
+        usb_router.reject_card(&pending_card.card_id, "usb-op"),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        usb_router.approve_job_profile("usb_blocked_job"),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        usb_router.approve_job_profile_as("usb_blocked_job", "usb-op"),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        usb_router.set_job_profile_enabled("usb_blocked_job", true, "usb-op"),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        usb_router.set_job_profile_enabled("usb_blocked_job", false, "usb-op"),
+        Err(RouterError::PolicyDenied(_))
+    ));
+
+    let mut usb_gui_reg = McpServerRegistry::new(PolicyMode::AllowMutating);
+    for action in RouterEngine::gui_operator_actions(Arc::clone(&usb_router)) {
+        usb_gui_reg.register_action(action);
+    }
+    for (id, args) in [
+        (950, json!({ "card_id": pending_card.card_id, "dry_run": true })),
+        (
+            951,
+            json!({ "card_id": pending_card.card_id, "dry_run": false, "confirm_destructive": true }),
+        ),
+    ] {
+        let resp = usb_gui_reg
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "router.reject_card", "arguments": args }
+            }))
+            .unwrap();
+        assert_eq!(resp["error"]["code"], json!(-32003), "got {resp}");
+    }
+
+    // 3. In LiveHost mode, set_job_profile_enabled enforces attributed_actor validation and records os-user provenance
+    live_router
+        .approve_job_profile_as("usb_blocked_job", "cli-operator")
+        .unwrap();
+    for bad in ["", "   ", "op\nforged", "op (os-user=root)"] {
+        assert!(
+            matches!(
+                live_router.set_job_profile_enabled("usb_blocked_job", false, bad),
+                Err(RouterError::InvalidInput(_))
+            ),
+            "expected InvalidInput for bad actor {bad:?}"
+        );
+    }
+    live_router
+        .set_job_profile_enabled("usb_blocked_job", false, "cli-operator")
+        .unwrap();
+    let entries = live_router.list_custody_entries().unwrap();
+    let disable_entry = entries
+        .iter()
+        .find(|e| e.operation == "disable_job_profile")
+        .expect("disable_job_profile entry");
+    assert!(
+        disable_entry.actor.starts_with("cli-operator (os-user="),
+        "expected attributed actor, got {}",
+        disable_entry.actor
+    );
+    live_router.verify_custody_chain().unwrap();
 }

@@ -787,6 +787,11 @@ impl RouterEngine {
     }
 
     pub fn reject_card(&self, card_id: &str, actor: &str) -> Result<ApprovalCard, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Rejecting remediation cards is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let actor = &attributed_actor(actor)?;
         let decided_at = Utc::now().to_rfc3339();
         let reject_note = json!({ "rejected_by": actor, "decided_at": decided_at });
@@ -1003,6 +1008,11 @@ impl RouterEngine {
     }
 
     pub fn approve_job_profile_as(&self, profile_id: &str, actor: &str) -> Result<JobProfile, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Approving job profiles is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let actor = &attributed_actor(actor)?;
         let profile_id = validate_profile_id(profile_id)?;
         let decided_at = Utc::now().to_rfc3339();
@@ -1051,6 +1061,12 @@ impl RouterEngine {
         enabled: bool,
         actor: &str,
     ) -> Result<JobProfile, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Modifying job profiles is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
+        let actor = &attributed_actor(actor)?;
         let profile_id = validate_profile_id(profile_id)?;
         let decided_at = Utc::now().to_rfc3339();
         let op = if enabled {
@@ -1332,26 +1348,30 @@ impl RouterEngine {
         reg
     }
 
-    /// Returns the 6 compact flagship meta-tools (~800 prompt tokens total).
-    pub fn meta_tools(router: Arc<Self>) -> Vec<Arc<dyn ActionCommand>> {
+    fn meta_tools_with(router: Option<Arc<Self>>) -> Vec<Arc<dyn ActionCommand>> {
         vec![
-            Arc::new(HostSummaryMetaTool {
-                router: Arc::clone(&router),
-            }),
-            Arc::new(RunRunbookMetaTool {
-                router: Arc::clone(&router),
-            }),
-            Arc::new(FindToolsMetaTool {
-                router: Arc::clone(&router),
-            }),
-            Arc::new(CallReadonlyMetaTool {
-                router: Arc::clone(&router),
-            }),
-            Arc::new(StageFixMetaTool {
-                router: Arc::clone(&router),
-            }),
+            Arc::new(HostSummaryMetaTool { router: router.clone() }),
+            Arc::new(RunRunbookMetaTool { router: router.clone() }),
+            Arc::new(FindToolsMetaTool { router: router.clone() }),
+            Arc::new(CallReadonlyMetaTool { router: router.clone() }),
+            Arc::new(StageFixMetaTool { router: router.clone() }),
             Arc::new(ManageScheduleMetaTool { router }),
         ]
+    }
+
+    /// Returns the 6 compact flagship MCP meta-tool schemas as JSON without opening SQLite `state_dir`.
+    pub fn list_mcp_tools_readonly() -> Value {
+        let mut reg =
+            McpServerRegistry::new(PolicyMode::ReadOnlyOnly).with_server_info("guap", env!("CARGO_PKG_VERSION"));
+        for tool in Self::meta_tools_with(None) {
+            reg.register_action(tool);
+        }
+        reg.list_tools()
+    }
+
+    /// Returns the 6 compact flagship meta-tools (~800 prompt tokens total).
+    pub fn meta_tools(router: Arc<Self>) -> Vec<Arc<dyn ActionCommand>> {
+        Self::meta_tools_with(Some(router))
     }
 
     /// `TableProvider` views for `guap-win32` and `guap-iced`.

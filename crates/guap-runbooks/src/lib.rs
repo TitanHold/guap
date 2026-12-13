@@ -590,6 +590,11 @@ impl RunbookEngine {
             let report_path_str = report_file.display().to_string();
             let manifest_path = PathBuf::from(format!("{report_path_str}.custody.json"));
             write_custody_manifest_json(&report.custody, &manifest_path)?;
+            if let Ok(raw) = fs::read_to_string(&manifest_path)
+                && let Ok(reloaded) = serde_json::from_str::<guap_export::CustodyManifest>(&raw)
+            {
+                report.custody = reloaded;
+            }
             exported_report_path = Some(report_path_str);
             exported_manifest_path = Some(manifest_path.display().to_string());
         }
