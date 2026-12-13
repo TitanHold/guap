@@ -1,16 +1,16 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
-PackageIdentifier: adpaolucci.guap
+PackageIdentifier: TitanHold.guap
 PackageVersion: 0.1.0
 PackageLocale: en-US
-Publisher: adpaolucci
+Publisher: TitanHold
 PublisherUrl: https://github.com/TitanHold
 PublisherSupportUrl: https://github.com/TitanHold/guap/issues
 PackageName: GUAP
 PackageUrl: https://guap.ca/guap/
 License: Apache-2.0
 LicenseUrl: https://github.com/TitanHold/guap/blob/main/LICENSE
-Copyright: Copyright (c) 2026 Andrew D. Paolucci
+Copyright: Copyright (c) 2026 TitanHold
 ShortDescription: Pure-Rust single-machine offline AI and IT administration appliance federating 10 domain suites (329 MCP tools) with deterministic runbooks, Approval Cards, and dual GUIs.
 Description: >-
   GUAP (Generalized Utility & Administration Platform) is a single-machine, pure-Rust offline AI

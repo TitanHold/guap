@@ -11,6 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 WS_ROOT="$(cd "${REPO_ROOT}/.." && pwd)"
 TARGET="${GUAP_TARGET:-x86_64-unknown-linux-gnu}"
+export GUAP_TARGET="${TARGET}"
 DIST_PARENT="${REPO_ROOT}/dist"
 DIST_DIR="${DIST_PARENT}/guap-usb-forensics"
 STAGE_BIN_DIR="${DIST_PARENT}/stage-bin"
@@ -47,7 +48,11 @@ for suite in forensics2rust fs2rust sys2rust net2rust chrome2rust mail2rust andr
   if [ -f "${WS_ROOT}/${suite}/Cargo.toml" ]; then
     (
       cd "${WS_ROOT}/${suite}"
-      cargo build --release --offline --locked --target "${TARGET}"
+      if [ "${suite}" = "forensics2rust" ]; then
+        cargo build --release --offline --locked --target "${TARGET}" -p "${suite}-mcp" -p forensics2rust-cli
+      else
+        cargo build --release --offline --locked --target "${TARGET}" -p "${suite}-mcp"
+      fi
     )
     echo "    -> Built suite: ${suite}"
   fi
@@ -55,7 +60,6 @@ done
 
 echo "[+] Assembling verifiable USB bundle with usb-forensics profile..."
 "${STAGE_BIN_DIR}/guap" \
-  --offline \
   --workspace-root "${WS_ROOT}" \
   bundle create \
   --profile usb-forensics \
@@ -68,7 +72,7 @@ echo "[+] Verifying USB bundle Merkle manifest and file layout..."
 if [ -f "${WS_ROOT}/guap-e2e/Cargo.toml" ]; then
   echo "[+] Running guap-e2e R4 compliance gate..."
   cargo run --manifest-path "${WS_ROOT}/guap-e2e/Cargo.toml" \
-    --release --offline --locked -p e2e-runner -- r4 --root "${WS_ROOT}"
+    --release --offline --locked -p e2e-runner -- --r4-check --guap-root "${WS_ROOT}"
 fi
 
 echo "[+] Generating out-of-bundle checksums (SHA-256 / SHA-512) and SBOM..."

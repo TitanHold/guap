@@ -1071,3 +1071,82 @@ fn conditional_write_args_return_policy_denied_before_schema_validation() {
         }
     }
 }
+
+#[test]
+fn locate_suite_mcp_binary_supports_target_triple_subdirectories_and_guap_target_env() {
+    let target = "x86_64-unknown-linux-gnu";
+    if let Ok(ws_str) = env::var("GUAP_TEST_TARGET_WS") {
+        let ws = Path::new(&ws_str);
+        let spec = &KNOWN_SUITES[6]; // mail2rust
+        let launch = locate_suite_mcp_binary(Some(ws), spec, true).expect("GUAP_TARGET launch");
+        let bin_file = exe_filename(spec.mcp_bin);
+        assert_eq!(
+            launch.program,
+            ws.join(spec.repo_dir)
+                .join("target")
+                .join(target)
+                .join("release")
+                .join(&bin_file)
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    let spec = &KNOWN_SUITES[6]; // mail2rust
+    let bin_file = exe_filename(spec.mcp_bin);
+    let target_rel_dir = ws.join(spec.repo_dir).join("target").join(target).join("release");
+    let target_dbg_dir = ws.join(spec.repo_dir).join("target").join(target).join("debug");
+    let host_dbg_dir = ws.join(spec.repo_dir).join("target").join("debug");
+    fs::create_dir_all(&target_rel_dir).unwrap();
+    fs::create_dir_all(&target_dbg_dir).unwrap();
+    fs::create_dir_all(&host_dbg_dir).unwrap();
+
+    fs::write(target_rel_dir.join(&bin_file), b"target-release").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(target_dbg_dir.join(&bin_file), b"target-debug").unwrap();
+    fs::write(host_dbg_dir.join(&bin_file), b"host-debug").unwrap();
+
+    // prefer_release = true selects target/<triple>/release even when target debug & host debug exist
+    let rel = locate_suite_mcp_binary_with_target(Some(ws), spec, true, Some(target)).expect("target release");
+    assert_eq!(rel.program, target_rel_dir.join(&bin_file));
+
+    // prefer_release = false with newer target debug selects target/<triple>/debug
+    let dbg = locate_suite_mcp_binary_with_target(Some(ws), spec, false, Some(target)).expect("target debug");
+    assert_eq!(dbg.program, target_dbg_dir.join(&bin_file));
+
+    // Unknown target triple falls back to target/debug
+    let fallback = locate_suite_mcp_binary_with_target(Some(ws), spec, false, Some("aarch64-unknown-linux-gnu"))
+        .expect("host fallback");
+    assert_eq!(fallback.program, host_dbg_dir.join(&bin_file));
+
+    // Real GUAP_TARGET environment variable integration check without unsafe env::set_var
+    let exe = env::current_exe().unwrap();
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "tests::locate_suite_mcp_binary_supports_target_triple_subdirectories_and_guap_target_env",
+        ])
+        .env_remove("CARGO_BUILD_TARGET")
+        .env("GUAP_TARGET", target)
+        .env("GUAP_TEST_TARGET_WS", ws)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child GUAP_TARGET check failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn known_suites_expected_tools_hint_matches_329_total() {
+    let mail2mail = KNOWN_SUITES
+        .iter()
+        .find(|s| s.suite_id == "mail2mail")
+        .expect("mail2mail spec");
+    assert_eq!(mail2mail.expected_tools_hint, 8);
+    let total: usize = KNOWN_SUITES.iter().map(|s| s.expected_tools_hint).sum();
+    assert_eq!(total, 329);
+}

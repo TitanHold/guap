@@ -392,44 +392,35 @@ pub enum CustodyCommand {
     },
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if let Ok(canon_base) = fs::canonicalize(p) {
-            let mut out = canon_base;
-            for comp in suffix_rev.into_iter().rev() {
-                match comp {
-                    Component::Normal(s) => out.push(s),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        out.pop();
-                    }
-                    Component::RootDir | Component::Prefix(_) => {}
-                }
-            }
-            return out;
-        }
-        let Some(name) = p.file_name() else {
-            break;
-        };
-        suffix_rev.push(Component::Normal(name));
-        cur = p.parent();
-    }
-    let mut normalized = PathBuf::new();
+fn resolve_path_for_separation(path: &Path) -> PathBuf {
+    let mut out = if !path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_))) {
+        std::env::current_dir()
+            .ok()
+            .and_then(|cwd| fs::canonicalize(&cwd).ok().or(Some(cwd)))
+            .unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if let Ok(canon) = fs::canonicalize(&out) {
+                    out = canon;
+                }
+                out.pop();
             }
-            other => normalized.push(other.as_os_str()),
+            Component::Normal(seg) => {
+                out.push(seg);
+                if let Ok(canon) = fs::canonicalize(&out) {
+                    out = canon;
+                }
+            }
         }
     }
-    normalized
+    out
 }
 
 /// Ensures `custody_dir` never overlaps with or resolves inside `evidence_root`.
@@ -437,14 +428,16 @@ pub fn validate_write_separation(evidence_root: &Path, custody_dir: &Path) -> Re
     if evidence_root.as_os_str().is_empty() || custody_dir.as_os_str().is_empty() {
         return Err("Invalid empty path for --evidence-root or --custody-dir.".to_string());
     }
-    let canonical_evidence = canonicalize_or_normalize(evidence_root);
-    let canonical_custody = canonicalize_or_normalize(custody_dir);
+    let resolved_evidence = resolve_path_for_separation(evidence_root);
+    let resolved_custody = resolve_path_for_separation(custody_dir);
 
-    if canonical_custody.starts_with(&canonical_evidence) {
+    if guap_export::is_inside_root(custody_dir, evidence_root)
+        || guap_export::is_inside_root(&resolved_custody, &resolved_evidence)
+    {
         return Err(format!(
             "CRITICAL: Write separation violation! Custody output directory ('{}') cannot reside inside evidence root ('{}').",
-            canonical_custody.display(),
-            canonical_evidence.display()
+            resolved_custody.display(),
+            resolved_evidence.display()
         ));
     }
 
@@ -582,6 +575,14 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 report.mismatches.len()
             );
         }
+        return Ok(());
+    }
+
+    if let Commands::Mcp { tools: true } = &cli.command {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&RouterEngine::list_mcp_tools_readonly())?
+        );
         return Ok(());
     }
 
@@ -1043,12 +1044,9 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 );
             }
         }
-        Commands::Mcp { tools } => {
+        Commands::Mcp { tools: true } => unreachable!("handled before build_stack"),
+        Commands::Mcp { tools: false } => {
             let reg = RouterEngine::build_mcp_registry(router);
-            if *tools {
-                println!("{}", serde_json::to_string_pretty(&reg.list_tools())?);
-                return Ok(());
-            }
             reg.serve_stdio()?;
         }
         Commands::Bundle { action } => match action {
@@ -1102,7 +1100,7 @@ fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
     let Ok(raw) = fs::read_to_string("/proc/mounts") else {
         return true;
     };
-    let canon = canonicalize_or_normalize(evidence_root);
+    let canon = resolve_path_for_separation(evidence_root);
     let canon_str = canon.to_string_lossy();
     let mut best: Option<(usize, Vec<String>)> = None;
     for line in raw.lines() {
@@ -1219,6 +1217,11 @@ fn run_custody_chain(
     }
 
     write_custody_manifest_json(&child, &destination)?;
+    if let Ok(raw) = fs::read_to_string(&destination)
+        && let Ok(reloaded) = serde_json::from_str::<CustodyManifest>(&raw)
+    {
+        child = reloaded;
+    }
 
     if as_json {
         println!(
@@ -1821,5 +1824,83 @@ mod tests {
         let final_card = router_after_live.get_card(&card_id).unwrap();
         assert_eq!(final_card.status, "rolled_back");
         router_after_live.verify_custody_chain().unwrap();
+    }
+
+    #[test]
+    fn validate_write_separation_rejects_parent_traversal_and_symlink_traversal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let custody_root = tmp.path().join("custody");
+        let other_custody = tmp.path().join("other_custody");
+        fs::create_dir_all(&evidence_root).unwrap();
+        fs::create_dir_all(&custody_root).unwrap();
+        fs::create_dir_all(&other_custody).unwrap();
+
+        // Direct `..` traversal through nonexistent directory into evidence_root is rejected
+        let direct_traversal = custody_root
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("evidence")
+            .join("out");
+        let err = validate_write_separation(&evidence_root, &direct_traversal).unwrap_err();
+        assert!(err.contains("Write separation violation"), "unexpected err: {err}");
+
+        // Traversal out to an unrelated sibling directory is allowed
+        let safe_traversal = custody_root
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("other_custody")
+            .join("out");
+        validate_write_separation(&evidence_root, &safe_traversal).unwrap();
+
+        // `custody/nonexistent/../../symlink_to_evidence/out` is rejected
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let symlink_to_evidence = tmp.path().join("symlink_to_evidence");
+            symlink(&evidence_root, &symlink_to_evidence).unwrap();
+            let symlink_traversal = custody_root
+                .join("nonexistent")
+                .join("..")
+                .join("..")
+                .join("symlink_to_evidence")
+                .join("out");
+            let sym_err = validate_write_separation(&evidence_root, &symlink_traversal).unwrap_err();
+            assert!(
+                sym_err.contains("Write separation violation"),
+                "expected symlink traversal rejection, got: {sym_err}"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_dir;
+            let symlink_to_evidence = tmp.path().join("symlink_to_evidence");
+            if symlink_dir(&evidence_root, &symlink_to_evidence).is_ok() {
+                let symlink_traversal = custody_root
+                    .join("nonexistent")
+                    .join("..")
+                    .join("..")
+                    .join("symlink_to_evidence")
+                    .join("out");
+                let sym_err = validate_write_separation(&evidence_root, &symlink_traversal).unwrap_err();
+                assert!(sym_err.contains("Write separation violation"));
+            }
+        }
+    }
+
+    #[test]
+    fn cli_mcp_tools_is_readonly_and_does_not_open_sqlite_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Place a regular file at `blocker` so any attempt to create `blocker/state` fails.
+        let blocker = tmp.path().join("blocker");
+        fs::write(&blocker, b"not-a-directory").unwrap();
+        let state_dir = blocker.join("state");
+
+        let cli = Cli::try_parse_from(["guap", "--state-dir", state_dir.to_str().unwrap(), "mcp", "--tools"]).unwrap();
+        run_cli(&cli).expect("`guap mcp --tools` must succeed without touching state_dir");
+        assert!(!state_dir.exists());
     }
 }

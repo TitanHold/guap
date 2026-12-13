@@ -91,6 +91,7 @@ impl GuapFlagshipHost {
             }
         };
 
+        let mut validation_warnings = Vec::new();
         let status = match card.status.as_str() {
             "pending" => ApprovalStatus::Pending,
             "executed" => ApprovalStatus::Executed {
@@ -100,7 +101,36 @@ impl GuapFlagshipHost {
             "rolled_back" => ApprovalStatus::RolledBack,
             "rejected" => ApprovalStatus::Rejected,
             "stale" => ApprovalStatus::Stale,
-            _ => ApprovalStatus::Pending,
+            "executing" => {
+                validation_warnings.push(
+                    "Approval card status is 'executing' (interrupted or in-flight execution); treating as stale—verify host state and stage a fresh card if needed.".to_string(),
+                );
+                ApprovalStatus::Stale
+            }
+            "rolling_back" => {
+                validation_warnings.push(
+                    "Approval card status is 'rolling_back' (interrupted or in-flight rollback); treating as stale—inspect rollback receipt before retrying.".to_string(),
+                );
+                ApprovalStatus::Stale
+            }
+            "failed" => {
+                validation_warnings.push(
+                    "Approval card status is 'failed' (execution failed); treating as stale—review execution error and stage a new card if needed.".to_string(),
+                );
+                ApprovalStatus::Stale
+            }
+            "rollback_failed" => {
+                validation_warnings.push(
+                    "Approval card status is 'rollback_failed' (compensating rollback failed); treating as stale—verify host state manually.".to_string(),
+                );
+                ApprovalStatus::Stale
+            }
+            other => {
+                validation_warnings.push(format!(
+                    "Unrecognized approval card status '{other}'; treating as stale (non-approvable)."
+                ));
+                ApprovalStatus::Stale
+            }
         };
 
         ApprovalCardViewModel {
@@ -110,7 +140,7 @@ impl GuapFlagshipHost {
             cli_preview: format!("guap stage {} --args '{}'", card.tool_id, card.arguments),
             json_rpc_args: card.arguments.to_string(),
             dry_run_diff_summary: vec![card.dry_run_preview.to_string()],
-            validation_warnings: Vec::new(),
+            validation_warnings,
             rollback,
             status,
         }
@@ -252,30 +282,88 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
         if trimmed.is_empty() {
             return Err("empty CLI command".to_string());
         }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let tokens = tokenize_cli(trimmed)?;
         let mut query = GuapQuery::new();
         let mut warnings = Vec::new();
+        let mut explicit_table: Option<String> = None;
+        let mut positional: Vec<String> = Vec::with_capacity(tokens.len());
 
-        if let Some(pos) = tokens.iter().position(|t| *t == "--filter")
-            && let Some(expr) = tokens.get(pos + 1)
-        {
-            query.filter_expr = Some(expr.trim_matches('"').to_string());
+        let mut idx = 0;
+        while idx < tokens.len() {
+            let tok = &tokens[idx];
+            if tok == "--filter" {
+                if let Some(expr) = tokens.get(idx + 1) {
+                    query.filter_expr = Some(expr.clone());
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(expr) = tok.strip_prefix("--filter=") {
+                query.filter_expr = Some(expr.to_string());
+                idx += 1;
+                continue;
+            } else if tok == "--table" {
+                if let Some(table_id) = tokens.get(idx + 1) {
+                    if !table_id.is_empty() {
+                        explicit_table = Some(table_id.clone());
+                    }
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(table_id) = tok.strip_prefix("--table=") {
+                if !table_id.is_empty() {
+                    explicit_table = Some(table_id.to_string());
+                }
+                idx += 1;
+                continue;
+            } else if matches!(
+                tok.as_str(),
+                "--profile"
+                    | "--evidence-root"
+                    | "--custody-dir"
+                    | "--workspace-root"
+                    | "--state-dir"
+                    | "--format"
+                    | "--out-dir"
+            ) {
+                idx += if idx + 1 < tokens.len() { 2 } else { 1 };
+                continue;
+            } else if tok.starts_with("--") {
+                idx += 1;
+                continue;
+            }
+            positional.push(tok.clone());
+            idx += 1;
         }
 
-        let tool_id = if let Some(pos) = tokens.iter().position(|t| *t == "run")
-            && let Some(rb_id) = tokens.get(pos + 1)
+        let tool_id = if let Some(pos) = positional.iter().position(|t| t == "run")
+            && let Some(rb_id) = positional.get(pos + 1)
+            && !rb_id.is_empty()
         {
             format!("runbook:{rb_id}")
-        } else if let Some(pos) = tokens.iter().position(|t| *t == "--table")
-            && let Some(table_id) = tokens.get(pos + 1)
+        } else if let Some(table_id) = explicit_table {
+            table_id
+        } else if let Some(rb_tok) = positional.iter().find(|t| {
+            t.strip_prefix("runbook:")
+                .is_some_and(|id| CORE_RUNBOOKS.iter().any(|rb| rb.id == id))
+        }) {
+            rb_tok.clone()
+        } else if let Some(provider_id) = positional
+            .iter()
+            .find(|t| self.providers.iter().any(|p| p.tool_id() == t.as_str()))
         {
-            (*table_id).to_string()
-        } else if tokens.contains(&"approvals") {
+            provider_id.clone()
+        } else if positional.iter().any(|t| t == "approvals") {
             "router.approvals".to_string()
-        } else if tokens.contains(&"tools") {
+        } else if positional.iter().any(|t| t == "jobs") {
+            "router.jobs".to_string()
+        } else if positional.iter().any(|t| t == "custody") {
+            "router.custody".to_string()
+        } else if positional.iter().any(|t| t == "tools") {
             "catalog.tools".to_string()
+        } else if positional.iter().any(|t| t == "runbooks") {
+            "runbooks.catalog".to_string()
         } else {
-            if !tokens.contains(&"status") && !tokens.contains(&"suites") {
+            if !positional.iter().any(|t| t == "status" || t == "suites") {
                 warnings.push("Mapped command to default catalog.suites view".to_string());
             }
             "catalog.suites".to_string()
@@ -350,6 +438,71 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
             Err(err) => Some(Err(err.to_string())),
         }
     }
+}
+
+fn tokenize_cli(raw: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if next == q || next == '\\' {
+                            current.push(next);
+                            chars.next();
+                        } else {
+                            current.push(c);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    in_token = true;
+                } else if c == '\\' {
+                    in_token = true;
+                    if let Some(&next) = chars.peek() {
+                        if next.is_whitespace() || next == '"' || next == '\'' || next == '\\' {
+                            current.push(next);
+                            chars.next();
+                        } else {
+                            current.push(c);
+                        }
+                    } else {
+                        current.push(c);
+                    }
+                } else {
+                    current.push(c);
+                    in_token = true;
+                }
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unterminated quote in CLI command".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
 }
 
 #[cfg(test)]
@@ -468,5 +621,127 @@ mod tests {
             .expect("host handles undo")
             .expect_err("non-restorable card must refuse undo");
         assert!(undo_err.contains("non-restorable"));
+    }
+
+    #[test]
+    fn card_to_view_model_maps_non_pending_inflight_failed_and_unknown_statuses_to_stale_with_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+        let router =
+            Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), catalog, runbooks).unwrap());
+        let host = GuapFlagshipHost::new(Arc::clone(router.catalog()), Arc::clone(router.runbooks()), router);
+
+        let base_card = ApprovalCard {
+            card_id: "card-status-test".to_string(),
+            created_at: "2026-12-01T00:00:00Z".to_string(),
+            status: "pending".to_string(),
+            suite_id: "sys2rust".to_string(),
+            tool_id: "sys2rust/hw_service_control".to_string(),
+            rationale: "test".to_string(),
+            rollback_hint: "restore".to_string(),
+            arguments: serde_json::json!({ "target": "Fax" }),
+            dry_run_preview: serde_json::json!({ "dry_run": true }),
+            execution_result: None,
+            custody_merkle_sha256: None,
+            decided_at: None,
+        };
+
+        let pending_vm = host.card_to_view_model(&base_card);
+        assert_eq!(pending_vm.status, ApprovalStatus::Pending);
+        assert!(pending_vm.validation_warnings.is_empty());
+
+        for non_pending in [
+            "executing",
+            "rolling_back",
+            "failed",
+            "rollback_failed",
+            "corrupted_unknown",
+        ] {
+            let mut card = base_card.clone();
+            card.status = non_pending.to_string();
+            let vm = host.card_to_view_model(&card);
+            assert_eq!(
+                vm.status,
+                ApprovalStatus::Stale,
+                "status '{non_pending}' must map to Stale"
+            );
+            assert!(
+                !vm.validation_warnings.is_empty() && vm.validation_warnings[0].contains(non_pending),
+                "expected descriptive warning for '{non_pending}', got {:?}",
+                vm.validation_warnings
+            );
+        }
+    }
+
+    #[test]
+    fn parse_cli_into_state_handles_quoted_filters_and_preserves_valid_selections_without_table_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+        let router =
+            Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), catalog, runbooks).unwrap());
+        let mut host = GuapFlagshipHost::new(Arc::clone(router.catalog()), Arc::clone(router.runbooks()), router);
+
+        // 1. Double-quoted filter stays intact (spaces preserved, quotes stripped)
+        let (tool, q, warnings) = host
+            .parse_cli_into_state(r#"guap status --filter "pid > 1000""#)
+            .unwrap();
+        assert_eq!(tool, "catalog.suites");
+        assert_eq!(q.filter_expr.as_deref(), Some("pid > 1000"));
+        assert!(warnings.is_empty());
+
+        // 2. Single-quoted and escaped-quote filters stay intact
+        let (tool, q, _) = host
+            .parse_cli_into_state(r#"guap status --filter 'name == "foo bar"'"#)
+            .unwrap();
+        assert_eq!(tool, "catalog.suites");
+        assert_eq!(q.filter_expr.as_deref(), Some(r#"name == "foo bar""#));
+
+        let (_, q, _) = host
+            .parse_cli_into_state(r#"guap status --filter="msg == \"ok\"""#)
+            .unwrap();
+        assert_eq!(q.filter_expr.as_deref(), Some(r#"msg == "ok""#));
+
+        let (_, q, _) = host
+            .parse_cli_into_state(r#"guap status --filter 'it\'s > 0'"#)
+            .unwrap();
+        assert_eq!(q.filter_expr.as_deref(), Some("it's > 0"));
+
+        // 3. Valid tool_id and runbook: selections are preserved when --table is omitted
+        let (tool, q, warnings) = host
+            .parse_cli_into_state(r#"router.approvals --filter "status == pending""#)
+            .unwrap();
+        assert_eq!(tool, "router.approvals");
+        assert_eq!(q.filter_expr.as_deref(), Some("status == pending"));
+        assert!(warnings.is_empty());
+
+        let (tool, q, warnings) = host
+            .parse_cli_into_state(r#"runbook:health_and_security_posture --filter "status == ok""#)
+            .unwrap();
+        assert_eq!(tool, "runbook:health_and_security_posture");
+        assert_eq!(q.filter_expr.as_deref(), Some("status == ok"));
+        assert!(warnings.is_empty());
+
+        let (tool, q, warnings) = host
+            .parse_cli_into_state(r#"guap runbook run network_and_lan_triage --filter "pid > 10""#)
+            .unwrap();
+        assert_eq!(tool, "runbook:network_and_lan_triage");
+        assert_eq!(q.filter_expr.as_deref(), Some("pid > 10"));
+        assert!(warnings.is_empty());
+
+        // 4. Filter text containing a tool name must not hijack selection
+        let (tool, q, warnings) = host
+            .parse_cli_into_state(r#"guap status --filter "router.approvals""#)
+            .unwrap();
+        assert_eq!(tool, "catalog.suites");
+        assert_eq!(q.filter_expr.as_deref(), Some("router.approvals"));
+        assert!(warnings.is_empty());
+
+        // 5. Unterminated quote returns a parse error
+        assert!(
+            host.parse_cli_into_state(r#"guap status --filter "pid > 1000"#)
+                .is_err()
+        );
     }
 }

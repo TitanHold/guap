@@ -23,7 +23,7 @@ Single-machine per-host MSI (`Zero background services or daemons`, Charter `G3`
 ## 3. Windows Package Manager (`winget`) & `Scoop`
 
 ```powershell
-winget validate --manifest .\packaging\winget\manifests\a\adpaolucci\guap\0.1.0
+winget validate --manifest .\packaging\winget\manifests\t\TitanHold\guap\0.1.0
 scoop install .\packaging\scoop\guap.json
 ```
 

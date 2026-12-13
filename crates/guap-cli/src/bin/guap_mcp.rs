@@ -65,6 +65,18 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .try_init();
 
+    run_guap_mcp(args)
+}
+
+fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
+    if args.tools {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&RouterEngine::list_mcp_tools_readonly())?
+        );
+        return Ok(());
+    }
+
     let mut cat_cfg = if args.offline {
         CatalogConfig::offline()
     } else {
@@ -89,11 +101,6 @@ fn main() -> anyhow::Result<()> {
     validate_state_dir(&router_cfg.state_dir, &router_cfg.protected_roots)?;
     let router = Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?);
     let registry = RouterEngine::build_mcp_registry(router);
-
-    if args.tools {
-        println!("{}", serde_json::to_string_pretty(&registry.list_tools())?);
-        return Ok(());
-    }
     registry.serve_stdio()
 }
 
@@ -138,5 +145,28 @@ mod tests {
             .is_err()
         );
         assert!(validate_state_dir(&custody.join("state"), &roots).is_ok());
+    }
+
+    #[test]
+    fn guap_mcp_tools_flag_does_not_open_or_create_sqlite_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Place a regular file at `blocker` so any attempt to create `blocker/state` fails.
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, b"not-a-directory").unwrap();
+        let state_dir = blocker.join("state");
+
+        let args = Args::try_parse_from(["guap-mcp", "--tools", "--state-dir", state_dir.to_str().unwrap()]).unwrap();
+        run_guap_mcp(args).expect("--tools must not create or open state_dir");
+        assert!(!state_dir.exists());
+
+        // Verify readonly schema list matches full RouterEngine registry output
+        let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+        let router =
+            Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().join("ephemeral")), cat, rb).unwrap());
+        assert_eq!(
+            RouterEngine::list_mcp_tools_readonly(),
+            RouterEngine::build_mcp_registry(router).list_tools()
+        );
     }
 }
