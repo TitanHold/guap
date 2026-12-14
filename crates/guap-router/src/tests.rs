@@ -1917,3 +1917,59 @@ fn usb_forensics_denies_reject_card_and_job_approval_enable_and_validates_actor(
     );
     live_router.verify_custody_chain().unwrap();
 }
+
+#[test]
+fn custody_log_reopen_does_not_reseal_tampered_empty_entry_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+    let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+    let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+
+    let router = RouterEngine::new(
+        RouterConfig {
+            state_dir: state_dir.clone(),
+            in_memory_db: false,
+            ..RouterConfig::default()
+        },
+        Arc::clone(&cat),
+        Arc::clone(&rb),
+    )
+    .unwrap();
+    let card = router
+        .stage_fix(
+            "sys2rust/hw_service_control",
+            &json!({ "target": "Fax" }),
+            "Custody tamper test",
+            "Restore Fax",
+        )
+        .unwrap();
+    router.approve_card(&card.card_id, "operator-a").unwrap();
+    router.verify_custody_chain().unwrap();
+    drop(router);
+
+    // Tamper with the persisted SQLite DB by modifying actor and clearing entry_hash to ''
+    let db_path = state_dir.join("guap_state.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let changed = conn
+            .execute("UPDATE custody_log SET actor = 'forged-actor', entry_hash = ''", [])
+            .unwrap();
+        assert!(changed >= 1);
+    }
+
+    // Reopening RouterEngine must NOT silently re-seal the tampered row
+    let reopened = RouterEngine::new(
+        RouterConfig {
+            state_dir,
+            in_memory_db: false,
+            ..RouterConfig::default()
+        },
+        cat,
+        rb,
+    )
+    .unwrap();
+    let err = reopened
+        .verify_custody_chain()
+        .expect_err("tampered custody_log row with cleared entry_hash must fail verification");
+    assert!(matches!(err, RouterError::CustodyChainTampered(_)), "got {err:?}");
+}
