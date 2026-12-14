@@ -3,7 +3,7 @@
 mod bundle;
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -393,34 +393,7 @@ pub enum CustodyCommand {
 }
 
 fn resolve_path_for_separation(path: &Path) -> PathBuf {
-    let mut out = if !path.has_root() && !matches!(path.components().next(), Some(Component::Prefix(_))) {
-        std::env::current_dir()
-            .ok()
-            .and_then(|cwd| fs::canonicalize(&cwd).ok().or(Some(cwd)))
-            .unwrap_or_default()
-    } else {
-        PathBuf::new()
-    };
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if let Ok(canon) = fs::canonicalize(&out) {
-                    out = canon;
-                }
-                out.pop();
-            }
-            Component::Normal(seg) => {
-                out.push(seg);
-                if let Ok(canon) = fs::canonicalize(&out) {
-                    out = canon;
-                }
-            }
-        }
-    }
-    out
+    guap_table::path_guard::canonicalize_or_normalize(path)
 }
 
 /// Ensures `custody_dir` never overlaps with or resolves inside `evidence_root`.
@@ -1096,27 +1069,55 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string("/proc/mounts") else {
-        return true;
-    };
+fn unescape_proc_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_proc_mounts_readonly(evidence_root: &Path, raw: &str) -> bool {
     let canon = resolve_path_for_separation(evidence_root);
     let canon_str = canon.to_string_lossy();
     let mut best: Option<(usize, Vec<String>)> = None;
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(_dev), Some(mnt), Some(_fs), Some(opts)) = (parts.next(), parts.next(), parts.next(), parts.next())
+        let (Some(_dev), Some(mnt_raw), Some(_fs), Some(opts)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
+        let mnt = unescape_proc_mount_field(mnt_raw);
         if canon_str == mnt || (mnt != "/" && canon_str.starts_with(&format!("{mnt}/"))) || mnt == "/" {
             let score = mnt.len();
-            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            if best.as_ref().is_none_or(|(b, _)| score >= *b) {
                 best = Some((score, opts.split(',').map(str::to_string).collect()));
             }
         }
     }
     best.is_some_and(|(_, flags)| flags.iter().any(|f| f == "ro"))
+}
+
+fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string("/proc/mounts") else {
+        return true;
+    };
+    parse_proc_mounts_readonly(evidence_root, &raw)
 }
 
 fn read_manifest_json(path: &Path) -> anyhow::Result<CustodyManifest> {
@@ -1252,7 +1253,16 @@ fn run_custody_manifest_verify(manifest_path: &Path, parent_path: Option<&Path>,
 
     let mut parent_verified = false;
     if let Some(p_path) = parent_path {
-        let parent = read_manifest_json(p_path)?;
+        let parent_raw =
+            fs::read_to_string(p_path).map_err(|e| anyhow::anyhow!("failed reading {}: {e}", p_path.display()))?;
+        let parent: CustodyManifest = serde_json::from_str(&parent_raw)
+            .map_err(|e| anyhow::anyhow!("invalid CustodyManifest JSON in {}: {e}", p_path.display()))?;
+        verify_custody_manifest_strict(&parent).map_err(|e| {
+            anyhow::anyhow!(
+                "parent CustodyManifest strict verification failed for {}: {e}",
+                p_path.display()
+            )
+        })?;
         if !child.verify_parent_link(&parent) {
             anyhow::bail!(
                 "CustodyManifest parent-child link mismatch: child ({}) does not match parent ({})",

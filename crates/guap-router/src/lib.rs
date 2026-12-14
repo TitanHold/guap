@@ -470,60 +470,61 @@ fn init_schema_and_defaults(conn: &mut Connection) -> Result<(), rusqlite::Error
             "ALTER TABLE custody_log ADD COLUMN entry_hash TEXT NOT NULL DEFAULT ''",
             [],
         )?;
-    }
 
-    // Idempotently seal any unsealed legacy rows (empty entry_hash) in rowid ASC order
-    // inside the same BEGIN IMMEDIATE transaction so concurrent openers cannot interleave.
-    let unsealed_count: i64 = tx.query_row("SELECT COUNT(*) FROM custody_log WHERE entry_hash = ''", [], |r| {
-        r.get(0)
-    })?;
-    if unsealed_count > 0 {
-        let mut all_rows = Vec::new();
-        {
-            let mut stmt = tx.prepare(
-                "SELECT rowid, receipt_id, recorded_at, actor, operation, target_id,
-                        merkle_sha256, merkle_sha512, manifest_path, entry_hash
-                 FROM custody_log ORDER BY rowid ASC",
-            )?;
-            let iter = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                ))
-            })?;
-            for row in iter {
-                all_rows.push(row?);
-            }
-        }
-        let mut prev_hash = CUSTODY_GENESIS_HASH.to_string();
-        for (rowid, receipt_id, recorded_at, actor, operation, target_id, m256, m512, mpath, cur_hash) in all_rows {
-            if cur_hash.is_empty() {
-                let entry_hash = compute_custody_entry_hash(
-                    &receipt_id,
-                    &recorded_at,
-                    &actor,
-                    &operation,
-                    &target_id,
-                    &m256,
-                    &m512,
-                    &mpath,
-                    &prev_hash,
-                );
-                tx.execute(
-                    "UPDATE custody_log SET prev_receipt_hash = ?1, entry_hash = ?2 WHERE rowid = ?3",
-                    params![prev_hash, entry_hash, rowid],
+        // One-time migration: seal legacy pre-chain rows in rowid ASC order inside the same
+        // BEGIN IMMEDIATE transaction. Never run on already-migrated DBs so tampered rows with
+        // cleared `entry_hash = ''` are detected by `verify_custody_chain` rather than re-sealed.
+        let unsealed_count: i64 = tx.query_row("SELECT COUNT(*) FROM custody_log WHERE entry_hash = ''", [], |r| {
+            r.get(0)
+        })?;
+        if unsealed_count > 0 {
+            let mut all_rows = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT rowid, receipt_id, recorded_at, actor, operation, target_id,
+                            merkle_sha256, merkle_sha512, manifest_path, entry_hash
+                     FROM custody_log ORDER BY rowid ASC",
                 )?;
-                prev_hash = entry_hash;
-            } else {
-                prev_hash = cur_hash;
+                let iter = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                })?;
+                for row in iter {
+                    all_rows.push(row?);
+                }
+            }
+            let mut prev_hash = CUSTODY_GENESIS_HASH.to_string();
+            for (rowid, receipt_id, recorded_at, actor, operation, target_id, m256, m512, mpath, cur_hash) in all_rows {
+                if cur_hash.is_empty() {
+                    let entry_hash = compute_custody_entry_hash(
+                        &receipt_id,
+                        &recorded_at,
+                        &actor,
+                        &operation,
+                        &target_id,
+                        &m256,
+                        &m512,
+                        &mpath,
+                        &prev_hash,
+                    );
+                    tx.execute(
+                        "UPDATE custody_log SET prev_receipt_hash = ?1, entry_hash = ?2 WHERE rowid = ?3",
+                        params![prev_hash, entry_hash, rowid],
+                    )?;
+                    prev_hash = entry_hash;
+                } else {
+                    prev_hash = cur_hash;
+                }
             }
         }
     }

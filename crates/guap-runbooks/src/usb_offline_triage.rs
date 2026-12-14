@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 use chrono::Utc;
 use guap_catalog::{SuiteCatalog, ToolExecMode};
@@ -8,6 +8,7 @@ use guap_export::custody::{
     CustodyLeaf, CustodyManifest, EdgeCaseFlag, MountVerification, sha256_hex, sha512_hex, try_build_custody_manifest,
     write_custody_manifest_json,
 };
+use guap_table::path_guard::canonicalize_or_normalize;
 use guap_table::target::{TargetContext, TargetProfile};
 use guap_volume::HostPlatform;
 use serde::{Deserialize, Serialize};
@@ -262,7 +263,7 @@ impl UsbOfflineTriageRunbook {
         }
 
         if let Some(cat) = catalog {
-            let args = json!({ "source": system_hive.to_string_lossy() });
+            let args = json!({ "source_path": system_hive.to_string_lossy() });
             self.invoke_parser_tool(cat, "parse_sys_hives", "forensics2rust/hive.offline", &args, &mut logs);
         }
 
@@ -315,7 +316,7 @@ impl UsbOfflineTriageRunbook {
         if evtx_count > 0
             && let Some(cat) = catalog
         {
-            let args = json!({ "source": evtx_dir.to_string_lossy() });
+            let args = json!({ "source_path": evtx_dir.to_string_lossy() });
             self.invoke_parser_tool(cat, "audit_event_logs", "forensics2rust/evtx.all", &args, &mut logs);
         }
 
@@ -451,6 +452,7 @@ impl UsbOfflineTriageRunbook {
         manifest.target_profile = self.context.active_profile;
         manifest.mount_verification = self.mount_verification.clone();
         manifest.edge_case_flags = self.detected_flags.clone();
+        manifest.seal_envelope();
 
         if write_error.is_none() && !self.context.custody_dir.as_os_str().is_empty() {
             let manifest_path = self.context.custody_dir.join("CustodyManifest.json");
@@ -586,51 +588,26 @@ fn check_write_separation(evidence_root: &Path, custody_dir: &Path) -> Result<()
     Ok(())
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    let mut suffix_rev: Vec<Component<'_>> = Vec::new();
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        let probe = if p.as_os_str().is_empty() { Path::new(".") } else { p };
-        if let Ok(canon_base) = fs::canonicalize(probe) {
-            let mut out = canon_base;
-            for comp in suffix_rev.into_iter().rev() {
-                match comp {
-                    Component::Normal(s) => out.push(s),
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        out.pop();
-                    }
-                    Component::RootDir | Component::Prefix(_) => {}
-                }
-            }
-            return out;
-        }
-        let Some(last) = p.components().next_back() else {
-            break;
-        };
-        match last {
-            Component::Normal(_) | Component::ParentDir | Component::CurDir => {
-                suffix_rev.push(last);
-                cur = p.parent();
-            }
-            Component::RootDir | Component::Prefix(_) => break,
+fn unescape_proc_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
     }
-
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// How the evidence-root mount was observed on this host.
@@ -665,16 +642,18 @@ fn probe_linux_mount_info_from_table(evidence_root: &Path, raw: &str) -> Option<
 
     for line in raw.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(dev), Some(mnt), Some(fs_type), Some(opts)) =
+        let (Some(dev_raw), Some(mnt_raw), Some(fs_type), Some(opts)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
+        let dev = unescape_proc_mount_field(dev_raw);
+        let mnt = unescape_proc_mount_field(mnt_raw);
         if target_str == mnt || (mnt != "/" && target_str.starts_with(&format!("{mnt}/"))) || mnt == "/" {
             let score = mnt.len();
-            if best_match.as_ref().is_none_or(|(best_len, ..)| score > *best_len) {
+            if best_match.as_ref().is_none_or(|(best_len, ..)| score >= *best_len) {
                 let flags: Vec<String> = opts.split(',').map(|s| s.to_string()).collect();
-                best_match = Some((score, dev.to_string(), fs_type.to_string(), flags));
+                best_match = Some((score, dev, fs_type.to_string(), flags));
             }
         }
     }
@@ -965,5 +944,43 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(!results[0].success);
         assert!(!runbook.mount_verification.as_ref().unwrap().is_read_only_verified);
+    }
+
+    #[test]
+    fn linux_mount_table_unescapes_octal_spaces_and_prefers_later_stacked_mount() {
+        assert_eq!(
+            unescape_proc_mount_field(r"/mnt/ro\040disk\134part\011a\012b"),
+            "/mnt/ro disk\\part\ta\nb"
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let stacked_root = tmp.path().join("case evidence");
+        let ro_root = tmp.path().join("ro disk");
+        fs::create_dir_all(&stacked_root).unwrap();
+        fs::create_dir_all(&ro_root).unwrap();
+
+        let escape_proc = |p: &Path| {
+            canonicalize_or_normalize(p)
+                .to_string_lossy()
+                .replace('\\', "\\134")
+                .replace(' ', "\\040")
+        };
+        let stacked_esc = escape_proc(&stacked_root);
+        let ro_esc = escape_proc(&ro_root);
+        let raw = format!(
+            "/dev/sda1 / ext4 rw,relatime 0 0\n\
+             /dev/sdb1 {stacked_esc} ext4 ro,noatime,nodev,noexec,nosuid 0 0\n\
+             /dev/sdc1 {stacked_esc} ext4 rw,relatime 0 0\n\
+             /dev/sdd1 {ro_esc} ntfs3 ro,noatime,nodev,noexec,nosuid 0 0\n"
+        );
+        let stacked = probe_linux_mount_info_from_table(&stacked_root, &raw).expect("matched stacked mount");
+        assert_eq!(stacked.block_device, "/dev/sdc1");
+        assert!(
+            !stacked.is_read_only_verified,
+            "later rw stacked mount must override earlier ro mount"
+        );
+
+        let escaped = probe_linux_mount_info_from_table(&ro_root, &raw).expect("matched octal-escaped mount");
+        assert_eq!(escaped.block_device, "/dev/sdd1");
+        assert!(escaped.is_read_only_verified);
     }
 }
