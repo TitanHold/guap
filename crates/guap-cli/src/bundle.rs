@@ -201,18 +201,24 @@ fn stage_windows_vc_runtime_dlls(out_dir: &Path, staged_rel_paths: &mut Vec<Path
             return Ok(());
         };
         let redist_dir = PathBuf::from(redist_os);
-        let lower_dir = redist_dir.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-        if lower_dir.contains("\\system32") || lower_dir.contains("\\syswow64") {
+        let redist_meta = fs::symlink_metadata(&redist_dir)
+            .with_context(|| format!("GUAP_VCREDIST_DIR does not exist: {}", redist_dir.display()))?;
+        if redist_meta.file_type().is_symlink() || !redist_meta.is_dir() {
             bail!(
-                "refusing to harvest Windows system DLLs from protected OS directory {}",
+                "GUAP_VCREDIST_DIR must be a non-symlink directory: {}",
                 redist_dir.display()
             );
         }
-        if !redist_dir.is_dir() {
-            bail!(
-                "GUAP_VCREDIST_DIR does not exist or is not a directory: {}",
-                redist_dir.display()
-            );
+        let canon_redist = fs::canonicalize(&redist_dir)
+            .with_context(|| format!("failed canonicalizing GUAP_VCREDIST_DIR {}", redist_dir.display()))?;
+        for candidate in [&redist_dir, &canon_redist] {
+            let lower_dir = candidate.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if lower_dir.contains("\\system32") || lower_dir.contains("\\syswow64") {
+                bail!(
+                    "refusing to harvest Windows system DLLs from protected OS directory {}",
+                    candidate.display()
+                );
+            }
         }
         for dll in RUNTIME_DLLS {
             let rel = PathBuf::from("llm").join(dll);
@@ -323,6 +329,7 @@ pub fn create_portable_bundle_with_profile(
         let Some(ref launch) = suite.launch else {
             continue;
         };
+        validate_safe_bundle_segment(&suite.suite_id, "suite_id")?;
         let mut copied_suite = false;
         if suite.suite_id == "mail2mail" {
             // For `mail2mail`, `prefix_args[0]` is `<repo>/mail2mcp.py` when running from source;
@@ -606,44 +613,77 @@ fn ensure_no_symlink_components(bundle_dir: &Path, rel: &Path, raw_label: &str) 
     Ok(())
 }
 
+const MAX_BUNDLE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BUNDLE_WALK_DEPTH: usize = 64;
+
+fn validate_safe_bundle_segment(raw: &str, label: &str) -> anyhow::Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || !trimmed.as_bytes()[0].is_ascii_alphanumeric()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("invalid {label} '{raw}': must be a single safe ASCII path segment");
+    }
+    Ok(())
+}
+
 fn collect_bundle_disk_files(
     bundle_dir: &Path,
     rel_prefix: &Path,
     out: &mut BTreeSet<String>,
     symlink_violations: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-    let dir = if rel_prefix.as_os_str().is_empty() {
-        bundle_dir.to_path_buf()
-    } else {
-        bundle_dir.join(rel_prefix)
-    };
-    let entries = fs::read_dir(&dir).with_context(|| format!("failed reading bundle directory {}", dir.display()))?;
-    for entry_res in entries {
-        let entry = entry_res?;
-        let fname = entry.file_name();
-        let rel = if rel_prefix.as_os_str().is_empty() {
-            PathBuf::from(&fname)
+    let mut stack: Vec<(PathBuf, usize)> = vec![(rel_prefix.to_path_buf(), 0)];
+    while let Some((cur_rel, depth)) = stack.pop() {
+        if depth > MAX_BUNDLE_WALK_DEPTH {
+            let norm = cur_rel.to_string_lossy().replace('\\', "/");
+            symlink_violations.push(format!(
+                "{norm}: directory nesting exceeds maximum allowed depth ({MAX_BUNDLE_WALK_DEPTH})"
+            ));
+            continue;
+        }
+        let dir = if cur_rel.as_os_str().is_empty() {
+            bundle_dir.to_path_buf()
         } else {
-            rel_prefix.join(&fname)
+            bundle_dir.join(&cur_rel)
         };
-        let norm = rel.to_string_lossy().replace('\\', "/");
-        // Always inspect symlink_metadata BEFORE exempting `state` or the manifest JSON so
-        // symlinked `state/` or manifest replacements are detected and rejected.
-        let meta = fs::symlink_metadata(entry.path())?;
-        if meta.file_type().is_symlink() {
-            symlink_violations.push(format!("{norm}: symlinks are forbidden in portable bundle"));
-            continue;
-        }
-        if norm == "state" && meta.is_dir() {
-            continue;
-        }
-        if norm == "portable-manifest.custody.json" && meta.is_file() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_bundle_disk_files(bundle_dir, &rel, out, symlink_violations)?;
-        } else {
-            out.insert(norm);
+        let entries =
+            fs::read_dir(&dir).with_context(|| format!("failed reading bundle directory {}", dir.display()))?;
+        for entry_res in entries {
+            let entry = entry_res?;
+            let fname = entry.file_name();
+            let rel = if cur_rel.as_os_str().is_empty() {
+                PathBuf::from(&fname)
+            } else {
+                cur_rel.join(&fname)
+            };
+            let norm = rel.to_string_lossy().replace('\\', "/");
+            // Always inspect symlink_metadata BEFORE exempting `state` or the manifest JSON so
+            // symlinked `state/` or manifest replacements are detected and rejected.
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.file_type().is_symlink() {
+                symlink_violations.push(format!("{norm}: symlinks are forbidden in portable bundle"));
+                continue;
+            }
+            if norm == "state" && meta.is_dir() {
+                continue;
+            }
+            if norm == "portable-manifest.custody.json" && meta.is_file() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push((rel, depth + 1));
+            } else {
+                out.insert(norm);
+            }
         }
     }
     Ok(())
@@ -666,13 +706,26 @@ pub fn verify_portable_bundle(bundle_dir: &Path) -> anyhow::Result<BundleVerifyR
             actual_merkle_sha256: String::new(),
         });
     }
-    let mut manifest_file = open_regular_file_nofollow(&manifest_path)
+    let manifest_file = open_regular_file_nofollow(&manifest_path)
         .with_context(|| format!("failed opening custody manifest at {}", manifest_path.display()))?;
-    let mut raw = String::new();
+    let mut raw_bytes = Vec::new();
     manifest_file
-        .read_to_string(&mut raw)
+        .take(MAX_BUNDLE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .with_context(|| format!("failed reading custody manifest at {}", manifest_path.display()))?;
-    let manifest: CustodyManifest = serde_json::from_str(&raw)?;
+    if raw_bytes.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
+        return Ok(BundleVerifyReport {
+            bundle_dir: bundle_dir.display().to_string(),
+            verified: false,
+            checked_files: 0,
+            mismatches: vec![format!(
+                "portable-manifest.custody.json: exceeds maximum allowed size ({MAX_BUNDLE_MANIFEST_BYTES} bytes)"
+            )],
+            expected_merkle_sha256: String::new(),
+            actual_merkle_sha256: String::new(),
+        });
+    }
+    let manifest: CustodyManifest = serde_json::from_slice(&raw_bytes)?;
 
     let mut mismatches = Vec::new();
     if let Err(err) = verify_custody_manifest_strict(&manifest) {
@@ -1020,5 +1073,28 @@ mod tests {
         fs::create_dir_all(&empty_existing).unwrap();
         create_portable_bundle(&cat, &empty_existing, None, None, None, false).unwrap();
         assert!(verify_portable_bundle(&empty_existing).unwrap().verified);
+
+        // 8. Safe bundle segment validation rejects traversal / separators / colons
+        for bad in ["../evil", "a/b", "a\\b", "C:evil", "", ".hidden"] {
+            assert!(
+                validate_safe_bundle_segment(bad, "suite_id").is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(validate_safe_bundle_segment("sys2rust", "suite_id").is_ok());
+
+        // 9. Excessive directory depth fails closed cleanly without stack overflow
+        let mut deep = empty_existing.join("deep_nest");
+        for i in 0..=MAX_BUNDLE_WALK_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let deep_rep = verify_portable_bundle(&empty_existing).unwrap();
+        assert!(!deep_rep.verified);
+        assert!(
+            deep_rep.mismatches.iter().any(|m| m.contains("maximum allowed depth")),
+            "expected max depth violation, got: {:?}",
+            deep_rep.mismatches
+        );
     }
 }

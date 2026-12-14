@@ -88,12 +88,20 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
 
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+    let requested_profile: TargetProfile = args.profile.into();
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        enforce_portable_forensic_lock(exe_dir, requested_profile)?;
+    }
     let mut router_cfg = RouterConfig {
-        target_profile: args.profile.into(),
+        target_profile: requested_profile,
         ..RouterConfig::default()
     };
-    if let Some(ev) = args.evidence_root {
-        router_cfg.protected_roots = vec![ev];
+    if let Some(ev) = args.evidence_root
+        && !router_cfg.protected_roots.contains(&ev)
+    {
+        router_cfg.protected_roots.push(ev);
     }
     if let Some(sd) = args.state_dir {
         router_cfg.state_dir = sd;
@@ -102,6 +110,33 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
     let router = Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?);
     let registry = RouterEngine::build_mcp_registry(router);
     registry.serve_stdio()
+}
+
+fn enforce_portable_forensic_lock(exe_dir: &std::path::Path, requested_profile: TargetProfile) -> anyhow::Result<()> {
+    if !exe_dir.join("guap-portable.marker").is_file() {
+        return Ok(());
+    }
+    let info_path = exe_dir.join("portable-info.json");
+    if let Ok(raw) = std::fs::read_to_string(&info_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        let locked = val
+            .get("forensic_lock")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || val
+                .get("target_profile")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("usb-forensics"));
+        if locked && requested_profile != TargetProfile::UsbForensics {
+            anyhow::bail!(
+                "Safety Refusal: portable bundle at '{}' is forensic-locked to UsbForensics and cannot be downgraded to {:?}",
+                exe_dir.display(),
+                requested_profile
+            );
+        }
+    }
+    Ok(())
 }
 
 fn validate_state_dir(state_dir: &std::path::Path, protected_roots: &[PathBuf]) -> anyhow::Result<()> {
@@ -168,5 +203,20 @@ mod tests {
             RouterEngine::list_mcp_tools_readonly(),
             RouterEngine::build_mcp_registry(router).list_tools()
         );
+    }
+
+    #[test]
+    fn enforce_portable_forensic_lock_blocks_downgrade_to_live_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle = tmp.path();
+        std::fs::write(bundle.join("guap-portable.marker"), b"guap-portable\n").unwrap();
+        std::fs::write(
+            bundle.join("portable-info.json"),
+            r#"{"target_profile":"usb-forensics","forensic_lock":true}"#,
+        )
+        .unwrap();
+
+        assert!(enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost).is_err());
+        assert!(enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics).is_ok());
     }
 }

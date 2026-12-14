@@ -1,4 +1,87 @@
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::Component;
+
 use super::*;
+
+const MAX_CUSTODY_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
+static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, RouterError> {
+    let file = fs::File::open(path).map_err(|e| {
+        RouterError::CustodyChainTampered(format!("missing or unreadable {label} '{}': {e}", path.display()))
+    })?;
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| RouterError::CustodyChainTampered(format!("failed to read {label} '{}': {e}", path.display())))?;
+    if out.len() as u64 > max_bytes {
+        return Err(RouterError::CustodyChainTampered(format!(
+            "{label} '{}' exceeds maximum allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    Ok(out)
+}
+
+fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), RouterError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(RouterError::PolicyDenied(format!(
+            "refusing to write {label} through symbolic link '{}'",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(RouterError::Io(err)),
+    }
+}
+
+fn write_bytes_atomic_no_symlink(
+    parent_dir: &Path,
+    target_path: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<(), RouterError> {
+    ensure_not_symlink(parent_dir, "receipts directory")?;
+    fs::create_dir_all(parent_dir)?;
+    ensure_not_symlink(parent_dir, "receipts directory")?;
+    ensure_not_symlink(target_path, label)?;
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| RouterError::InvalidInput(format!("invalid {label} path '{}'", target_path.display())))?;
+
+    for _ in 0..64 {
+        let seq = RECEIPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+        let nonce = nanos
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(seq.wrapping_mul(1442695040888963407));
+        let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}.{nonce:016x}", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(mut f) => {
+                let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(RouterError::Io(err));
+                }
+                if let Err(err) = fs::rename(&tmp_path, target_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(RouterError::Io(err));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(RouterError::Io(err)),
+        }
+    }
+    Err(RouterError::Io(io::Error::other(format!(
+        "failed to create unique temporary file for {label} in '{}'",
+        parent_dir.display()
+    ))))
+}
 
 impl RouterEngine {
     pub fn new(
@@ -85,6 +168,23 @@ impl RouterEngine {
         }))
     }
 
+    fn validate_export_dir(&self, export_dir: Option<&Path>) -> Result<(), RouterError> {
+        if let Some(dir) = export_dir
+            && let Some(root) = self
+                .config
+                .protected_roots
+                .iter()
+                .find(|root| is_inside_root(dir, root))
+        {
+            return Err(RouterError::PolicyDenied(format!(
+                "export_dir '{}' cannot reside inside protected root '{}'",
+                dir.display(),
+                root.display()
+            )));
+        }
+        Ok(())
+    }
+
     /// Execute Runbook #7 (`usb_offline_triage`) and record a chained entry in `custody_log`.
     pub fn execute_usb_offline_triage(
         &self,
@@ -93,6 +193,7 @@ impl RouterEngine {
         format: ExportFormat,
         actor: &str,
     ) -> Result<RunbookReport, RouterError> {
+        self.validate_export_dir(export_dir)?;
         let report = self.runbooks.execute_usb_offline_triage(context, export_dir, format)?;
         let manifest_path = report
             .exported_manifest_path
@@ -118,6 +219,7 @@ impl RouterEngine {
         format: ExportFormat,
         actor: &str,
     ) -> Result<RunbookReport, RouterError> {
+        self.validate_export_dir(export_dir)?;
         let report = self.runbooks.execute(runbook_id, export_dir, format)?;
         let manifest_path = report
             .exported_manifest_path
@@ -429,11 +531,11 @@ impl RouterEngine {
         let receipt_path = receipts_dir.join(format!("{}.receipt.json", card.card_id));
         let manifest_path = receipts_dir.join(format!("{}.custody.json", card.card_id));
         let persist_result: Result<(String, String), RouterError> = (|| {
-            fs::create_dir_all(&receipts_dir)?;
             let receipt_bytes = serde_json::to_vec_pretty(&json!({
                 "card_id": card.card_id,
                 "approved_by": actor,
                 "decided_at": decided_at,
+                "suite_id": card.suite_id,
                 "tool_id": card.tool_id,
                 "rationale": card.rationale,
                 "rollback_hint": card.rollback_hint,
@@ -442,7 +544,7 @@ impl RouterEngine {
                 "execution_result": exec_json,
                 "status": new_status,
             }))?;
-            fs::write(&receipt_path, &receipt_bytes)?;
+            write_bytes_atomic_no_symlink(&receipts_dir, &receipt_path, &receipt_bytes, "approval receipt")?;
 
             let leaf = CustodyLeaf {
                 index: 0,
@@ -456,6 +558,7 @@ impl RouterEngine {
                 env!("CARGO_PKG_VERSION"),
                 vec![leaf],
             );
+            ensure_not_symlink(&manifest_path, "approval custody manifest")?;
             write_custody_manifest_json(&manifest, &manifest_path)
                 .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
             Ok((manifest.merkle_root_sha256, manifest.merkle_root_sha512))
@@ -510,18 +613,17 @@ impl RouterEngine {
         }
     }
 
-    pub(super) fn verify_card_execution_receipt(&self, card: &ApprovalCard) -> Result<CustodyManifest, RouterError> {
+    pub(super) fn verify_card_execution_receipt(
+        &self,
+        card: &ApprovalCard,
+    ) -> Result<(CustodyManifest, Value), RouterError> {
         let receipts_dir = self.receipts_dir();
         let receipt_path = receipts_dir.join(format!("{}.receipt.json", card.card_id));
         let manifest_path = receipts_dir.join(format!("{}.custody.json", card.card_id));
 
-        let manifest_raw = fs::read_to_string(&manifest_path).map_err(|e| {
-            RouterError::CustodyChainTampered(format!(
-                "missing or unreadable approval custody manifest '{}': {e}",
-                manifest_path.display()
-            ))
-        })?;
-        let manifest: CustodyManifest = serde_json::from_str(&manifest_raw).map_err(|e| {
+        let manifest_bytes =
+            read_bounded_bytes(&manifest_path, MAX_CUSTODY_ARTIFACT_BYTES, "approval custody manifest")?;
+        let manifest: CustodyManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
             RouterError::CustodyChainTampered(format!(
                 "corrupted approval custody manifest '{}': {e}",
                 manifest_path.display()
@@ -549,12 +651,7 @@ impl RouterEngine {
         }
 
         let leaf = &manifest.leaves[0];
-        let receipt_bytes = fs::read(&receipt_path).map_err(|e| {
-            RouterError::CustodyChainTampered(format!(
-                "missing or unreadable approval receipt '{}': {e}",
-                receipt_path.display()
-            ))
-        })?;
+        let receipt_bytes = read_bounded_bytes(&receipt_path, MAX_CUSTODY_ARTIFACT_BYTES, "approval receipt")?;
         let actual_len = receipt_bytes.len() as u64;
         let actual_256 = sha256_hex(&receipt_bytes);
         let actual_512 = sha512_hex(&receipt_bytes);
@@ -577,15 +674,20 @@ impl RouterEngine {
         })?;
         if receipt_json.get("card_id").and_then(Value::as_str) != Some(card.card_id.as_str())
             || receipt_json.get("status").and_then(Value::as_str) != Some("executed")
+            || receipt_json.get("tool_id").and_then(Value::as_str) != Some(card.tool_id.as_str())
+            || receipt_json
+                .get("suite_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != card.suite_id.as_str())
         {
             return Err(RouterError::CustodyChainTampered(format!(
-                "approval receipt '{}' card_id/status mismatch for '{}'",
+                "approval receipt '{}' card_id/tool_id/suite_id/status mismatch for '{}'",
                 receipt_path.display(),
                 card.card_id
             )));
         }
 
-        Ok(manifest)
+        Ok((manifest, receipt_json))
     }
 
     /// Compensating rollback for an `executed` Approval Card using its captured [`RollbackSnapshot`].
@@ -606,19 +708,28 @@ impl RouterEngine {
             return Err(RouterError::InvalidCardState(existing.card_id, existing.status));
         }
 
-        let approval_manifest = self.verify_card_execution_receipt(&existing)?;
+        let (approval_manifest, verified_receipt) = self.verify_card_execution_receipt(&existing)?;
 
-        let snapshot_val = existing
-            .execution_result
-            .as_ref()
+        let receipt_snapshot_val = verified_receipt
+            .get("execution_result")
             .and_then(|res| res.get("rollback_snapshot"))
             .ok_or_else(|| {
                 RouterError::InvalidInput(format!(
-                    "approval card '{}' has no execution_result.rollback_snapshot",
+                    "verified approval receipt for '{}' has no execution_result.rollback_snapshot",
                     existing.card_id
                 ))
             })?;
-        let snapshot: RollbackSnapshot = serde_json::from_value(snapshot_val.clone()).map_err(|e| {
+        let sqlite_snapshot_val = existing
+            .execution_result
+            .as_ref()
+            .and_then(|res| res.get("rollback_snapshot"));
+        if sqlite_snapshot_val != Some(receipt_snapshot_val) {
+            return Err(RouterError::CustodyChainTampered(format!(
+                "approval card '{}' SQLite rollback_snapshot diverges from verified on-disk custody receipt",
+                existing.card_id
+            )));
+        }
+        let snapshot: RollbackSnapshot = serde_json::from_value(receipt_snapshot_val.clone()).map_err(|e| {
             RouterError::InvalidInput(format!(
                 "approval card '{}' has invalid rollback_snapshot: {e}",
                 existing.card_id
@@ -706,7 +817,6 @@ impl RouterEngine {
         let rollback_receipt_path = receipts_dir.join(format!("{}.rollback.receipt.json", card.card_id));
         let rollback_manifest_path = receipts_dir.join(format!("{}.rollback.custody.json", card.card_id));
         let persist_result: Result<(String, String), RouterError> = (|| {
-            fs::create_dir_all(&receipts_dir)?;
             let receipt_bytes = serde_json::to_vec_pretty(&json!({
                 "card_id": card.card_id,
                 "rolled_back_by": actor,
@@ -718,7 +828,12 @@ impl RouterEngine {
                 "execution_result": updated_exec,
                 "status": new_status,
             }))?;
-            fs::write(&rollback_receipt_path, &receipt_bytes)?;
+            write_bytes_atomic_no_symlink(
+                &receipts_dir,
+                &rollback_receipt_path,
+                &receipt_bytes,
+                "rollback receipt",
+            )?;
 
             let leaf = CustodyLeaf {
                 index: 0,
@@ -733,6 +848,7 @@ impl RouterEngine {
                 vec![leaf],
             );
             manifest.chain_from_parent(&approval_manifest);
+            ensure_not_symlink(&rollback_manifest_path, "rollback custody manifest")?;
             write_custody_manifest_json(&manifest, &rollback_manifest_path)
                 .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
             Ok((manifest.merkle_root_sha256, manifest.merkle_root_sha512))
@@ -1136,8 +1252,13 @@ impl RouterEngine {
     }
 
     /// Deterministic unattended runner (`guap job run <profile_id>`):
-    /// Refuses unapproved profiles and executes each step without needing an LLM.
+    /// Refuses `UsbForensics`, unapproved, or disabled profiles and executes each step without needing an LLM.
     pub fn run_job_profile(&self, profile_id: &str) -> Result<Value, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(
+                "Running job profiles is disabled in UsbForensics mode.".to_string(),
+            ));
+        }
         let job = self.get_job_profile(profile_id)?;
         if !job.approved {
             return Err(RouterError::JobNotApproved(profile_id.to_string()));
@@ -1250,13 +1371,8 @@ impl RouterEngine {
             }
             if !entry.manifest_path.starts_with("memory://") {
                 let manifest_path = Path::new(&entry.manifest_path);
-                let manifest_raw = fs::read_to_string(manifest_path).map_err(|e| {
-                    RouterError::CustodyChainTampered(format!(
-                        "entry #{idx} ('{}') manifest '{}' unreadable: {e}",
-                        entry.receipt_id, entry.manifest_path
-                    ))
-                })?;
-                let manifest: CustodyManifest = serde_json::from_str(&manifest_raw).map_err(|e| {
+                let manifest_bytes = read_bounded_bytes(manifest_path, MAX_CUSTODY_ARTIFACT_BYTES, "custody manifest")?;
+                let manifest: CustodyManifest = serde_json::from_slice(&manifest_bytes).map_err(|e| {
                     RouterError::CustodyChainTampered(format!(
                         "entry #{idx} ('{}') manifest '{}' invalid JSON: {e}",
                         entry.receipt_id, entry.manifest_path
@@ -1281,13 +1397,22 @@ impl RouterEngine {
                         continue;
                     }
                     let leaf_p = Path::new(&leaf.path);
-                    let resolved_leaf = if leaf_p.is_absolute() || leaf_p.exists() {
+                    let resolved_leaf = if leaf_p.is_absolute() {
                         leaf_p.to_path_buf()
-                    } else if let Some(parent) = manifest_path.parent() {
-                        let joined = parent.join(leaf_p);
-                        if joined.exists() { joined } else { leaf_p.to_path_buf() }
                     } else {
-                        leaf_p.to_path_buf()
+                        if leaf_p
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+                        {
+                            return Err(RouterError::CustodyChainTampered(format!(
+                                "entry #{idx} ('{}') relative leaf '{}' contains forbidden traversal component",
+                                entry.receipt_id, leaf.path
+                            )));
+                        }
+                        match manifest_path.parent() {
+                            Some(parent) if !parent.as_os_str().is_empty() => parent.join(leaf_p),
+                            _ => leaf_p.to_path_buf(),
+                        }
                     };
                     let (size_bytes, s256, s512) = hash_file_streaming(&resolved_leaf).map_err(|e| {
                         RouterError::CustodyChainTampered(format!(

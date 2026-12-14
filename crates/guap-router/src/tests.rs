@@ -1919,6 +1919,95 @@ fn usb_forensics_denies_reject_card_and_job_approval_enable_and_validates_actor(
 }
 
 #[test]
+fn router_hardens_rollback_snapshot_auth_runbook_export_root_and_usb_job_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let evidence_root = tmp.path().join("evidence");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&evidence_root).unwrap();
+
+    let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+    let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+
+    let mut cfg = RouterConfig {
+        state_dir: state_dir.clone(),
+        in_memory_db: false,
+        ..RouterConfig::default()
+    };
+    cfg.protected_roots = vec![evidence_root.clone()];
+    let router = RouterEngine::new(cfg, Arc::clone(&cat), Arc::clone(&rb)).unwrap();
+
+    // 1. Runbook export_dir inside protected_roots must be denied (-32003 / PolicyDenied)
+    let bad_export = evidence_root.join("reports");
+    let rb_err = router
+        .execute_runbook_with_custody(
+            "health_and_security_posture",
+            Some(&bad_export),
+            ExportFormat::Markdown,
+            "op",
+        )
+        .unwrap_err();
+    assert!(matches!(rb_err, RouterError::PolicyDenied(_)), "unexpected: {rb_err}");
+
+    // 2. Tampering SQLite execution_result_json.rollback_snapshot must fail CustodyChainTampered on rollback_card
+    let staged = router
+        .stage_fix(
+            "sys2rust/hw_service_control",
+            &json!({ "target": "Spooler" }),
+            "Auth rollback snapshot test",
+            "Restore Spooler",
+        )
+        .unwrap();
+    let executed = router.approve_card(&staged.card_id, "op-approve").unwrap();
+    {
+        let conn = router.lock_conn();
+        let mut tampered_exec = executed.execution_result.clone().unwrap();
+        tampered_exec["rollback_snapshot"]["target"] = json!("EVIL_TARGET");
+        conn.execute(
+            "UPDATE approval_cards SET execution_result_json = ?1 WHERE card_id = ?2",
+            params![serde_json::to_string(&tampered_exec).unwrap(), executed.card_id],
+        )
+        .unwrap();
+    }
+    let tamper_err = router.rollback_card(&executed.card_id, "op-rb", true).unwrap_err();
+    assert!(
+        matches!(tamper_err, RouterError::CustodyChainTampered(_)),
+        "expected CustodyChainTampered on SQLite snapshot tamper, got: {tamper_err}"
+    );
+
+    // 3. Previously approved & enabled job profile must still be denied when reopened in UsbForensics mode
+    router
+        .stage_job_profile(
+            "usb_run_denied",
+            "USB Run Denied Job",
+            "manual",
+            vec![JobProfileStep {
+                kind: "runbook".to_string(),
+                target: "health_and_security_posture".to_string(),
+                arguments: json!({}),
+            }],
+        )
+        .unwrap();
+    router.approve_job_profile_as("usb_run_denied", "op-approve").unwrap();
+
+    let usb_router = RouterEngine::new(
+        RouterConfig {
+            state_dir,
+            in_memory_db: false,
+            target_profile: TargetProfile::UsbForensics,
+            ..RouterConfig::default()
+        },
+        cat,
+        rb,
+    )
+    .unwrap();
+    let job_err = usb_router.run_job_profile("usb_run_denied").unwrap_err();
+    assert!(
+        matches!(job_err, RouterError::PolicyDenied(_)),
+        "expected PolicyDenied for run_job_profile in UsbForensics, got: {job_err}"
+    );
+}
+
+#[test]
 fn custody_log_reopen_does_not_reseal_tampered_empty_entry_hash() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
