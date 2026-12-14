@@ -1946,7 +1946,7 @@ fn router_hardens_rollback_snapshot_auth_runbook_export_root_and_usb_job_run() {
             "op",
         )
         .unwrap_err();
-    assert!(matches!(rb_err, RouterError::PolicyDenied(_)), "unexpected: {rb_err}");
+    assert!(matches!(rb_err, RouterError::PolicyDenied(_)));
 
     // 2. Tampering SQLite execution_result_json.rollback_snapshot must fail CustodyChainTampered on rollback_card
     let staged = router
@@ -1969,10 +1969,7 @@ fn router_hardens_rollback_snapshot_auth_runbook_export_root_and_usb_job_run() {
         .unwrap();
     }
     let tamper_err = router.rollback_card(&executed.card_id, "op-rb", true).unwrap_err();
-    assert!(
-        matches!(tamper_err, RouterError::CustodyChainTampered(_)),
-        "expected CustodyChainTampered on SQLite snapshot tamper, got: {tamper_err}"
-    );
+    assert!(matches!(tamper_err, RouterError::CustodyChainTampered(_)));
 
     // 3. Previously approved & enabled job profile must still be denied when reopened in UsbForensics mode
     router
@@ -2001,10 +1998,7 @@ fn router_hardens_rollback_snapshot_auth_runbook_export_root_and_usb_job_run() {
     )
     .unwrap();
     let job_err = usb_router.run_job_profile("usb_run_denied").unwrap_err();
-    assert!(
-        matches!(job_err, RouterError::PolicyDenied(_)),
-        "expected PolicyDenied for run_job_profile in UsbForensics, got: {job_err}"
-    );
+    assert!(matches!(job_err, RouterError::PolicyDenied(_)));
 }
 
 #[test]
