@@ -138,8 +138,8 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 - `guap-win32`: Zero-GPU native Windows `SysListView32` console (`WinSafe`).
 - `guap-iced`: Cross-platform `iced 0.14` console with `tiny-skia` software rendering support.
 
-### Shared Infrastructure (`guap-kit` — 5 Crates) & Verification (`guap-e2e` — 4 Crates)
-- **`guap-kit`**: `guap-table`, `guap-export`, `guap-gui-win32`, `guap-gui-iced`, `guap-mcp`.
+### Shared Infrastructure (`guap-kit` — 6 Crates) & Verification (`guap-e2e` — 4 Crates)
+- **`guap-kit`**: `guap-table`, `guap-export`, `guap-gui-win32`, `guap-gui-iced`, `guap-mcp`, `guap-volume`.
 - **`guap-e2e`**: `e2e-fixtures`, `e2e-tiers`, `e2e-r4`, `e2e-runner`.
 
 ---

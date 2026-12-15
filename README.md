@@ -1,5 +1,13 @@
 # GUAP — Generalized Utility & Administration Platform
 
+Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentation: https://guap.ca/guap/**](https://guap.ca/guap/) • [**Project Wiki**](https://github.com/TitanHold/guap/wiki)
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/TitanHold/guap/actions/workflows/ci.yml/badge.svg)](https://github.com/TitanHold/guap/actions/workflows/ci.yml)
+[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
+[![Workspace: 7 Crates](https://img.shields.io/badge/Workspace-7%20Crates-emerald.svg)](Cargo.toml)
+[![MCP: 6 Meta-Tools](https://img.shields.io/badge/MCP-6%20Meta--Tools%20%E2%86%92%20329%20Suite%20Tools-purple.svg)](crates/guap-router)
+
 > [!WARNING]
 > **Status: Alpha — Active Development, Not Ready for Public Use.** GUAP is currently under active development; APIs, CLI flags, profiles, and packaging formats are subject to change and are not yet ready for production or public use. Beta builds are planned for Q1 2027.
 
@@ -37,7 +45,7 @@
 
 - **Phase 1 — Target-Mode Metadata & Capability Classification (Core Implemented; GUI Badges Planned):** `target_mode` (`live-host` | `offline-artifact` | `dual`) schemas across all 10 suites, `tools_for_profile()` filtering in `guap-catalog`, and `available_in_profile` / `live-only` labeling in `guap-router` are implemented; mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced` remain planned.
 - **Phase 2 — `usb-forensics` Policy Lock & Custody Chaining (Core Implemented; Linux, macOS and Windows Volume Checks Implemented):** Hard-locked `PolicyMode::ReadOnlyOnly` (`-32003`), `--evidence-root` / `--custody-dir` write-separation checks, and `guap custody chain` / `verify` are implemented; runtime evidence-root verification fails closed on every host: Linux requires `ro,noatime,nodev,noexec,nosuid` via `/proc/mounts`, macOS requires the same five flags via `statfs`, and Windows requires a read-only volume (`FILE_READ_ONLY_VOLUME`) on a write-protected disk (`IOCTL_DISK_IS_WRITABLE`), because Windows has no noexec/nosuid/nodev equivalent (`guap-kit` `guap-volume`).
-- **Phase 3 — Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification (CLI Implemented; GUI & Tier-4 E2E Planned):** `usb_offline_triage` (Runbook #7) and `guap bundle create --profile usb-forensics` / `verify` are implemented. Runbook #7 invokes real offline suite parsers (`forensics2rust/hive.offline`, `forensics2rust/evtx.all`, and `chrome2rust/chrome2rust_unified_history`) over discovered evidence-root artifacts (with deterministic fallback when a suite binary is absent), and a missing SYSTEM hive emits `SYSTEM_HIVE_MISSING`; `tiny-skia` / Win32 profile & mount badges and Tier-4 zero-write integrity checks in `guap-e2e` remain planned.
+- **Phase 3 — Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification (CLI & Tier-4 E2E Implemented; GUI Badges Planned):** `usb_offline_triage` (Runbook #7), `guap bundle create --profile usb-forensics` / `verify`, and Tier-4 verification checks in `guap-e2e` (`396` checks across `79` fixtures) are implemented. Runbook #7 invokes real offline suite parsers (`forensics2rust/hive.offline`, `forensics2rust/evtx.all`, and `chrome2rust/chrome2rust_unified_history`) over discovered evidence-root artifacts (with deterministic fallback when a suite binary is absent), and a missing SYSTEM hive emits `SYSTEM_HIVE_MISSING`; `tiny-skia` / Win32 profile & mount badges remain planned.
 
 ---
 
@@ -60,6 +68,13 @@ cargo run -p guap-cli -- mcp
 cargo run -p guap-cli -- bundle create --out ./dist/guap-portable
 cargo run -p guap-cli -- bundle verify --dir ./dist/guap-portable
 ```
+
+## Wiki Documentation
+
+Explore the full [**`guap` Project Wiki**](https://github.com/TitanHold/guap/wiki):
+- [Home & Architecture Overview](https://github.com/TitanHold/guap/wiki/Home)
+- [Dual-Mode Roadmap (`ROADMAP.md`)](ROADMAP.md)
+- [Security Policy (`SECURITY.md`)](SECURITY.md)
 
 ## License
 
