@@ -96,10 +96,10 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build Release Binaries (x86_64 Windows MSVC Stack + CFG + CET)
+      - name: Build Release Binaries (x86_64 Windows MSVC Stack + CFG + CET + Static CRT)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         env:
-          RUSTFLAGS: -C link-arg=/STACK:16777216 -C control-flow-guard=on -C link-arg=/CETCOMPAT
+          RUSTFLAGS: -C link-arg=/STACK:16777216 -C control-flow-guard=on -C link-arg=/CETCOMPAT -C target-feature=+crt-static
         run: cargo build --release --locked --target ${{ matrix.target }} --workspace
 
       - name: Build Release Binaries
