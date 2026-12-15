@@ -13,6 +13,16 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 > **Platform Support:** Windows (`x86_64`) and Linux (`x86_64`). macOS is currently not supported for the time being.
 
+<!-- GUAP-ALPHA-START -->
+## v1 Alpha Pre-Release & Screenshots
+
+- **Initial v1 Alpha Release (`2026.12.15-5897`)**: [GUAP v1 Alpha (2026.12.15-5897)](https://github.com/TitanHold/guap/releases/tag/2026.12.15-5897) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+
+| Native Win32 (`guap-win32.exe`) | Cross-Platform Iced 0.14 (`guap-iced`) |
+| :---: | :---: |
+| ![guap Win32 GUI](docs/screenshots/guap-win32.png) | ![guap Iced GUI](docs/screenshots/guap-iced.png) |
+<!-- GUAP-ALPHA-END -->
+
 **`guap`** is the flagship single-machine, pure-Rust offline AI + human IT administration appliance for the [GUAP ecosystem](https://guap.ca/guap/). It federates all **10 GUAP domain suites (`329` MCP tools: `250` read-only + `79` mutating)** behind **7 deterministic IT triage runbooks (6 live-host + `usb_offline_triage`)**, a **6-meta-tool (`~800`-token) lazy MCP gateway**, **SQLite human Approval Cards**, **SHA-256/512 Merkle custody receipts**, a **loopback-enforced local `llama-server` AI troubleshooting agent**, and **dual Win32 + Iced desktop consoles**.
 
 ---
