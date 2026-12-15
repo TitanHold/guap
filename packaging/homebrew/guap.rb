@@ -4,15 +4,8 @@ class Guap < Formula
   version "0.1.0"
   license "Apache-2.0"
 
-  on_macos do
-    if Hardware::CPU.arm?
-      url "https://github.com/TitanHold/guap/releases/download/v0.1.0/guap-aarch64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-    else
-      url "https://github.com/TitanHold/guap/releases/download/v0.1.0/guap-x86_64-apple-darwin.tar.gz"
-      sha256 "0000000000000000000000000000000000000000000000000000000000000000"
-    end
-  end
+  # Platform Support: Linux (x86_64) via Homebrew; macOS is currently not supported for the time being.
+  depends_on :linux
 
   on_linux do
     if Hardware::CPU.intel?

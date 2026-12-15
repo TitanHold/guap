@@ -27,7 +27,7 @@ winget validate --manifest .\packaging\winget\manifests\t\TitanHold\guap\0.1.0
 scoop install .\packaging\scoop\guap.json
 ```
 
-## 4. Homebrew (`macOS` & `Linux`) & Debian (`.deb`)
+## 4. Homebrew (`Linux`; macOS is currently not supported for the time being) & Debian (`.deb`)
 
 ```bash
 brew install --formula ./packaging/homebrew/guap.rb

@@ -45,14 +45,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
             binary_ext: ""
             archive_ext: "tar.gz"
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            binary_ext: ""
-            archive_ext: "tar.gz"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            binary_ext: ""
-            archive_ext: "tar.gz"
 
     steps:
       - name: Checkout code
@@ -134,8 +126,8 @@ jobs:
           $hash = (Get-FileHash -Path "target/$pkgName.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $pkgName.zip" | Out-File -FilePath "target/$pkgName.zip.sha256" -Encoding ascii
 
-      - name: Package Release Assets (Unix)
-        if: runner.os != 'Windows'
+      - name: Package Release Assets (Linux)
+        if: runner.os == 'Linux'
         run: |
           PKG_NAME="guap-${{ matrix.target }}"
           DIR="target/$PKG_NAME"
