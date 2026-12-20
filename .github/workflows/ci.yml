@@ -93,6 +93,10 @@ jobs:
       if: runner.os == 'Linux'
       run: cargo fmt --check
 
+    - name: Test Packaging Scripts
+      if: runner.os == 'Linux'
+      run: python3 -m unittest discover -s scripts/tests -v
+
     - name: Clippy Linter
       run: cargo clippy --workspace --all-targets -- -D warnings
 
