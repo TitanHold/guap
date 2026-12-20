@@ -783,7 +783,8 @@ impl ActionCommand for RunRunbookMetaTool {
     }
 
     fn input_schema(&self) -> Value {
-        let ids: Vec<&str> = CORE_RUNBOOKS.iter().map(|r| r.id).collect();
+        let mut ids: Vec<&str> = CORE_RUNBOOKS.iter().map(|r| r.id).collect();
+        ids.push("usb_offline_triage");
         json!({
             "type": "object",
             "properties": {
