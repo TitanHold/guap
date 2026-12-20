@@ -2,18 +2,19 @@
 
 mod bundle;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use guap_catalog::{CatalogConfig, CatalogMode, SuiteCatalog, TargetContext, TargetProfile};
 use guap_export::custody::{
     CustodyLeaf, CustodyManifest, hash_file_streaming, sha256_hex, sha512_hex, try_build_custody_manifest,
-    verify_custody_manifest_strict, write_custody_manifest_json,
+    verify_custody_manifest_strict,
 };
 use guap_export::{ExportFormat, ExportOptions, export_table};
 use guap_llm::{DEFAULT_LLAMA_ENDPOINT, LlmClientConfig, LocalAdminAgent, probe_local_llama_server};
@@ -23,7 +24,9 @@ use guap_table::{CellValue, Row, TableData, TableQuery};
 use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
 
+const MAX_CUSTODY_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Operational execution profile selected via `--profile`.
 #[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -426,23 +429,6 @@ fn init_tracing() {
 }
 
 fn build_stack(cli: &Cli) -> anyhow::Result<Arc<RouterEngine>> {
-    let mut cat_cfg = if cli.offline {
-        CatalogConfig::offline()
-    } else {
-        CatalogConfig::default()
-    };
-    if let Some(ref root) = cli.workspace_root {
-        cat_cfg.workspace_root = Some(root.clone());
-    }
-    if cli.offline {
-        cat_cfg.mode = CatalogMode::Offline;
-    } else if matches!(cli.command, Commands::Bundle { .. }) {
-        cat_cfg.prefer_release_binaries = true;
-    }
-
-    let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
-    let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
-
     let mut router_cfg = RouterConfig::default();
     let profile: TargetProfile = cli.profile.into();
     if let Ok(exe_path) = std::env::current_exe()
@@ -461,6 +447,26 @@ fn build_stack(cli: &Cli) -> anyhow::Result<Arc<RouterEngine>> {
     {
         router_cfg.state_dir = cu.join("state");
     }
+
+    let mut cat_cfg = if cli.offline {
+        CatalogConfig::offline()
+    } else {
+        CatalogConfig::default()
+    };
+    if let Some(ref root) = cli.workspace_root {
+        cat_cfg.workspace_root = Some(root.clone());
+    }
+    if cli.offline {
+        cat_cfg.mode = CatalogMode::Offline;
+    } else if matches!(cli.command, Commands::Bundle { .. }) {
+        cat_cfg.prefer_release_binaries = true;
+    }
+    if router_cfg.target_profile != TargetProfile::UsbForensics {
+        cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
+    }
+
+    let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
+    let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
     Ok(Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?))
 }
 
@@ -1132,9 +1138,131 @@ fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
     parse_proc_mounts_readonly(evidence_root, &raw)
 }
 
+fn ensure_not_symlink_if_present(path: &Path, label: &str) -> anyhow::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing to access {label} through symbolic link '{}'", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_manifest_bytes_no_symlink(path: &Path) -> anyhow::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).map_err(|e| anyhow::anyhow!("failed inspecting {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        anyhow::bail!(
+            "refusing to read symlinked or non-regular CustodyManifest '{}'",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_CUSTODY_MANIFEST_BYTES {
+        anyhow::bail!(
+            "CustodyManifest '{}' exceeds maximum allowed size ({MAX_CUSTODY_MANIFEST_BYTES} bytes)",
+            path.display()
+        );
+    }
+    let file = fs::File::open(path).map_err(|e| anyhow::anyhow!("failed opening {}: {e}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("failed inspecting opened {}: {e}", path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        anyhow::bail!("refusing to read non-regular CustodyManifest '{}'", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            anyhow::bail!("CustodyManifest '{}' changed during open", path.display());
+        }
+    }
+    let mut out = Vec::new();
+    file.take(MAX_CUSTODY_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| anyhow::anyhow!("failed reading {}: {e}", path.display()))?;
+    if out.len() as u64 > MAX_CUSTODY_MANIFEST_BYTES {
+        anyhow::bail!(
+            "CustodyManifest '{}' exceeds maximum allowed size ({MAX_CUSTODY_MANIFEST_BYTES} bytes)",
+            path.display()
+        );
+    }
+    Ok(out)
+}
+
+fn write_custody_manifest_atomic(manifest: &CustodyManifest, path: &Path) -> anyhow::Result<()> {
+    let parent_dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            ensure_not_symlink_if_present(parent, "custody manifest directory")?;
+            fs::create_dir_all(parent)?;
+            ensure_not_symlink_if_present(parent, "custody manifest directory")?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+    ensure_not_symlink_if_present(path, "custody manifest")?;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_file()
+    {
+        anyhow::bail!("refusing to overwrite non-regular CustodyManifest '{}'", path.display());
+    }
+
+    let bytes = if manifest.custody_version.is_some_and(|v| v >= 2) {
+        let mut sealed = manifest.clone();
+        sealed.seal_envelope();
+        serde_json::to_vec_pretty(&sealed)?
+    } else {
+        serde_json::to_vec_pretty(manifest)?
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid custody manifest path '{}'", path.display()))?;
+
+    for _ in 0..64 {
+        let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let nonce = nanos
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(seq.wrapping_mul(1442695040888963407));
+        let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}.{nonce:016x}", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
+            Ok(mut f) => {
+                let write_res = f.write_all(&bytes).and_then(|()| f.sync_all());
+                drop(f);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                if let Err(err) = fs::rename(&tmp_path, path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err.into());
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!(
+        "failed to create unique temporary file for custody manifest in '{}'",
+        parent_dir.display()
+    )
+}
+
 fn read_manifest_json(path: &Path) -> anyhow::Result<CustodyManifest> {
-    let raw = fs::read_to_string(path).map_err(|e| anyhow::anyhow!("failed reading {}: {e}", path.display()))?;
-    let manifest: CustodyManifest = serde_json::from_str(&raw)
+    let raw = read_manifest_bytes_no_symlink(path)?;
+    let manifest: CustodyManifest = serde_json::from_slice(&raw)
         .map_err(|e| anyhow::anyhow!("invalid CustodyManifest JSON in {}: {e}", path.display()))?;
     verify_custody_manifest_strict(&manifest)
         .map_err(|e| anyhow::anyhow!("CustodyManifest integrity check failed for {}: {e}", path.display()))?;
@@ -1229,9 +1357,9 @@ fn run_custody_chain(
         validate_write_separation(ev, &destination).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
 
-    write_custody_manifest_json(&child, &destination)?;
-    if let Ok(raw) = fs::read_to_string(&destination)
-        && let Ok(reloaded) = serde_json::from_str::<CustodyManifest>(&raw)
+    write_custody_manifest_atomic(&child, &destination)?;
+    if let Ok(raw) = read_manifest_bytes_no_symlink(&destination)
+        && let Ok(reloaded) = serde_json::from_slice::<CustodyManifest>(&raw)
     {
         child = reloaded;
     }
@@ -1257,17 +1385,15 @@ fn run_custody_chain(
 }
 
 fn run_custody_manifest_verify(manifest_path: &Path, parent_path: Option<&Path>, as_json: bool) -> anyhow::Result<()> {
-    let raw = fs::read_to_string(manifest_path)
-        .map_err(|e| anyhow::anyhow!("failed reading {}: {e}", manifest_path.display()))?;
-    let child: CustodyManifest = serde_json::from_str(&raw)?;
+    let raw = read_manifest_bytes_no_symlink(manifest_path)?;
+    let child: CustodyManifest = serde_json::from_slice(&raw)?;
     verify_custody_manifest_strict(&child)
         .map_err(|e| anyhow::anyhow!("CustodyManifest strict verification failed: {e}"))?;
 
     let mut parent_verified = false;
     if let Some(p_path) = parent_path {
-        let parent_raw =
-            fs::read_to_string(p_path).map_err(|e| anyhow::anyhow!("failed reading {}: {e}", p_path.display()))?;
-        let parent: CustodyManifest = serde_json::from_str(&parent_raw)
+        let parent_raw = read_manifest_bytes_no_symlink(p_path)?;
+        let parent: CustodyManifest = serde_json::from_slice(&parent_raw)
             .map_err(|e| anyhow::anyhow!("invalid CustodyManifest JSON in {}: {e}", p_path.display()))?;
         verify_custody_manifest_strict(&parent).map_err(|e| {
             anyhow::anyhow!(
@@ -1659,7 +1785,7 @@ mod tests {
         };
         let triage_manifest =
             try_build_custody_manifest(USB_OFFLINE_TRIAGE_RUNBOOK_ID, env!("CARGO_PKG_VERSION"), vec![leaf]).unwrap();
-        write_custody_manifest_json(&triage_manifest, &valid_custody.join("CustodyManifest.json")).unwrap();
+        write_custody_manifest_atomic(&triage_manifest, &valid_custody.join("CustodyManifest.json")).unwrap();
 
         // 3. Chain a pre-boot baseline manifest to the post-boot triage manifest and verify
         let preboot_path = valid_custody.join("preboot.json");
@@ -1716,7 +1842,7 @@ mod tests {
         // Tampering parent_manifest_sha256 must fail custody verify
         let mut tampered: CustodyManifest = serde_json::from_str(&fs::read_to_string(&chained_path).unwrap()).unwrap();
         tampered.parent_manifest_sha256 = Some("0".repeat(64));
-        write_custody_manifest_json(&tampered, &chained_path).unwrap();
+        write_custody_manifest_atomic(&tampered, &chained_path).unwrap();
         assert!(run_cli(&verify_chain_cli).is_err());
 
         // 4. Bundle create --profile usb-forensics & bundle verify
@@ -1983,7 +2109,33 @@ mod tests {
         let mut manifest = try_build_custody_manifest("test", "0.1.0", vec![leaf]).unwrap();
         manifest.custody_version = None;
         manifest.metadata_merkle_root_sha256 = None;
-        write_custody_manifest_json(&manifest, &manifest_path).unwrap();
+        write_custody_manifest_atomic(&manifest, &manifest_path).unwrap();
         assert!(read_manifest_json(&manifest_path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_custody_manifest_atomic_write_sets_0600_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let leaf = CustodyLeaf {
+            index: 0,
+            path: "memory://test".to_string(),
+            size_bytes: 4,
+            sha256: sha256_hex(b"test"),
+            sha512: sha512_hex(b"test"),
+        };
+        let manifest = try_build_custody_manifest("test", "0.1.0", vec![leaf]).unwrap();
+        let manifest_path = tmp.path().join("atomic.custody.json");
+        write_custody_manifest_atomic(&manifest, &manifest_path).unwrap();
+        let mode = fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(read_manifest_json(&manifest_path).is_ok());
+
+        let sym_path = tmp.path().join("sym.custody.json");
+        symlink(&manifest_path, &sym_path).unwrap();
+        assert!(read_manifest_json(&sym_path).is_err());
+        assert!(write_custody_manifest_atomic(&manifest, &sym_path).is_err());
     }
 }

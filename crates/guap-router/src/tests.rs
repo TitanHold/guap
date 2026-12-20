@@ -902,6 +902,36 @@ fn usb_forensics_profile_labels_find_tools_and_enforces_32003_refusals() {
         }))
         .unwrap();
     assert_eq!(live_only_call["error"]["code"], json!(-32003));
+
+    // Live-host runbooks are refused with -32003 under UsbForensics (even with dry_run=true).
+    for (id, dry_run) in [(206, true), (207, false)] {
+        let rb_refused = mcp
+            .handle_jsonrpc_request(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "guap_run_runbook",
+                    "arguments": { "runbook_id": "health_and_security_posture", "dry_run": dry_run }
+                }
+            }))
+            .unwrap();
+        assert_eq!(rb_refused["error"]["code"], json!(-32003));
+    }
+
+    // usb_offline_triage dry-run remains allowed under UsbForensics.
+    let usb_rb_dry = mcp
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 208,
+            "method": "tools/call",
+            "params": {
+                "name": "guap_run_runbook",
+                "arguments": { "runbook_id": "usb_offline_triage", "dry_run": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(usb_rb_dry["result"]["isError"], json!(false));
 }
 
 #[test]
@@ -1357,6 +1387,7 @@ for line in sys.stdin:
         call_timeout: Duration::from_secs(5),
         prefer_suite_offline_flag: false,
         prefer_release_binaries: false,
+        rollback_dir: None,
     }));
     assert_eq!(
         cat.get_suite("mail2mail").expect("mail2mail suite").availability,
@@ -2130,5 +2161,43 @@ fn custody_log_reopen_does_not_reseal_tampered_empty_entry_hash() {
     let err = reopened
         .verify_custody_chain()
         .expect_err("tampered custody_log row with cleared entry_hash must fail verification");
+    assert!(matches!(err, RouterError::CustodyChainTampered(_)), "got {err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn receipt_and_custody_manifest_files_use_0600_and_reject_symlinks() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+    let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+    let router = RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), cat, rb).unwrap();
+
+    let card = router
+        .stage_fix(
+            "sys2rust/hw_service_control",
+            &json!({ "target": "Fax" }),
+            "0600 permission test",
+            "Restore Fax",
+        )
+        .unwrap();
+    let executed = router.approve_card(&card.card_id, "operator-a").unwrap();
+
+    let receipt_path = router.receipts_dir().join(format!("{}.receipt.json", card.card_id));
+    let manifest_path = router.receipts_dir().join(format!("{}.custody.json", card.card_id));
+    assert_eq!(fs::metadata(&receipt_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Replacing the custody manifest with a symlink must fail verification without following it.
+    let backup = tmp.path().join("manifest.bak");
+    fs::rename(&manifest_path, &backup).unwrap();
+    symlink(&backup, &manifest_path).unwrap();
+    let err = router
+        .verify_card_execution_receipt(&executed)
+        .expect_err("symlinked custody manifest must be rejected");
     assert!(matches!(err, RouterError::CustodyChainTampered(_)), "got {err:?}");
 }

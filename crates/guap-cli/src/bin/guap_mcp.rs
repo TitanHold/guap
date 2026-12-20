@@ -77,17 +77,6 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut cat_cfg = if args.offline {
-        CatalogConfig::offline()
-    } else {
-        CatalogConfig::default()
-    };
-    if let Some(root) = args.workspace_root {
-        cat_cfg.workspace_root = Some(root);
-    }
-
-    let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
-    let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
     let requested_profile: TargetProfile = args.profile.into();
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
@@ -107,6 +96,21 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
         router_cfg.state_dir = sd;
     }
     validate_state_dir(&router_cfg.state_dir, &router_cfg.protected_roots)?;
+
+    let mut cat_cfg = if args.offline {
+        CatalogConfig::offline()
+    } else {
+        CatalogConfig::default()
+    };
+    if let Some(root) = args.workspace_root {
+        cat_cfg.workspace_root = Some(root);
+    }
+    if router_cfg.target_profile != TargetProfile::UsbForensics {
+        cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
+    }
+
+    let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
+    let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
     let router = Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?);
     let registry = RouterEngine::build_mcp_registry(router);
     registry.serve_stdio()

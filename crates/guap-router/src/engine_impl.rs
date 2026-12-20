@@ -8,9 +8,37 @@ const MAX_CUSTODY_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024;
 static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, RouterError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        RouterError::CustodyChainTampered(format!("missing or unreadable {label} '{}': {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(RouterError::CustodyChainTampered(format!(
+            "refusing to read symlinked or non-regular {label} '{}'",
+            path.display()
+        )));
+    }
     let file = fs::File::open(path).map_err(|e| {
         RouterError::CustodyChainTampered(format!("missing or unreadable {label} '{}': {e}", path.display()))
     })?;
+    let opened_meta = file.metadata().map_err(|e| {
+        RouterError::CustodyChainTampered(format!("failed inspecting {label} '{}': {e}", path.display()))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(RouterError::CustodyChainTampered(format!(
+            "refusing to read non-regular {label} '{}'",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            return Err(RouterError::CustodyChainTampered(format!(
+                "{label} '{}' changed during open",
+                path.display()
+            )));
+        }
+    }
     let mut out = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
@@ -59,7 +87,14 @@ fn write_bytes_atomic_no_symlink(
             .wrapping_mul(6364136223846793005)
             .wrapping_add(seq.wrapping_mul(1442695040888963407));
         let tmp_path = parent_dir.join(format!(".{file_name}.tmp.{}.{nonce:016x}", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp_path) {
             Ok(mut f) => {
                 let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
                 drop(f);
@@ -81,6 +116,22 @@ fn write_bytes_atomic_no_symlink(
         "failed to create unique temporary file for {label} in '{}'",
         parent_dir.display()
     ))))
+}
+
+fn write_custody_manifest_atomic(
+    parent_dir: &Path,
+    manifest: &CustodyManifest,
+    manifest_path: &Path,
+    label: &str,
+) -> Result<(), RouterError> {
+    let manifest_bytes = if manifest.custody_version.is_some_and(|v| v >= 2) {
+        let mut sealed = manifest.clone();
+        sealed.seal_envelope();
+        serde_json::to_vec_pretty(&sealed)?
+    } else {
+        serde_json::to_vec_pretty(manifest)?
+    };
+    write_bytes_atomic_no_symlink(parent_dir, manifest_path, &manifest_bytes, label)
 }
 
 impl RouterEngine {
@@ -558,9 +609,7 @@ impl RouterEngine {
                 env!("CARGO_PKG_VERSION"),
                 vec![leaf],
             );
-            ensure_not_symlink(&manifest_path, "approval custody manifest")?;
-            write_custody_manifest_json(&manifest, &manifest_path)
-                .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+            write_custody_manifest_atomic(&receipts_dir, &manifest, &manifest_path, "approval custody manifest")?;
             Ok((manifest.merkle_root_sha256, manifest.merkle_root_sha512))
         })();
 
@@ -848,9 +897,12 @@ impl RouterEngine {
                 vec![leaf],
             );
             manifest.chain_from_parent(&approval_manifest);
-            ensure_not_symlink(&rollback_manifest_path, "rollback custody manifest")?;
-            write_custody_manifest_json(&manifest, &rollback_manifest_path)
-                .map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+            write_custody_manifest_atomic(
+                &receipts_dir,
+                &manifest,
+                &rollback_manifest_path,
+                "rollback custody manifest",
+            )?;
             Ok((manifest.merkle_root_sha256, manifest.merkle_root_sha512))
         })();
 
