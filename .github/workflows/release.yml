@@ -201,6 +201,14 @@ jobs:
           fi
           printf 'tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Fill Packaging Manifest Hashes
+        shell: bash
+        env:
+          TAG: ${{ steps.get_tag.outputs.tag }}
+        run: |
+          python3 scripts/packaging_hashes.py --repo guap --version "$TAG" --tag "$TAG" --assets-dir dist
+          zip -r dist/packaging-manifests-ready.zip packaging
+
       - name: Record Windows Sandbox Review Gate
         shell: bash
         env:
