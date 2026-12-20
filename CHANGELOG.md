@@ -6,6 +6,7 @@ Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `YYYY.
 ## [Unreleased]
 
 ### Added & Changed
+- **MSRV Alignment (`1.92`)**: Aligned declared `rust-version` and current docs from `1.89` to `1.92` to match resolved `rfd 0.18.0` (`rust-version = "1.92"`).
 - **Runbook #7 Native Volume Verification on Windows (W05)**: `usb_offline_triage` now verifies the evidence root through `guap-kit`'s `guap-volume` on Windows (`FILE_READ_ONLY_VOLUME` and a write-protected disk via `IOCTL_DISK_IS_WRITABLE`), while Linux keeps the `/proc/mounts` check unchanged (a best-effort macOS `statfs` implementation requiring `ro,noatime,nodev,noexec,nosuid` is present in source, though macOS remains unsupported and untested in CI). A failed or unsupported probe fails closed.
 - **Pre-Spawn Schema Validation & Error-Code Preservation (`guap-catalog`)**: Enforced `guap_mcp::validate_against_schema()` inside `SuiteCatalog::call_tool()` when `SuiteAvailability::Ready` (before bridge flag injection and before subprocess spawn), rejecting invalid arguments without launching a child binary while preserving downstream `-32003` (`POLICY_DENIED`) and `-32602` (`INVALID_PARAMS`) JSON-RPC error codes and enforcing conditional-write `-32003` precedence.
 - **Compensating Rollback & Tamper-Checked Custody (`guap-router`, `guap-catalog`, `guap-cli`)**:

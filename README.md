@@ -4,7 +4,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/TitanHold/guap/actions/workflows/ci.yml/badge.svg)](https://github.com/TitanHold/guap/actions/workflows/ci.yml)
-[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.89%2B)-orange.svg)](Cargo.toml)
+[![Rust: 2024](https://img.shields.io/badge/Rust-2024%20(1.92%2B)-orange.svg)](Cargo.toml)
 [![Workspace: 7 Crates](https://img.shields.io/badge/Workspace-7%20Crates-emerald.svg)](Cargo.toml)
 [![MCP: 6 Meta-Tools](https://img.shields.io/badge/MCP-6%20Meta--Tools%20%E2%86%92%20329%20Suite%20Tools-purple.svg)](crates/guap-router)
 
