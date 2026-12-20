@@ -99,6 +99,10 @@ fn default_suite_config(dark_mode: bool) -> IcedSuiteConfig {
 }
 
 pub fn build_flagship_host(args: &LaunchArgs) -> Result<GuapFlagshipHost, String> {
+    let mut router_cfg = RouterConfig::default();
+    if let Some(ref sd) = args.state_dir {
+        router_cfg.state_dir = sd.clone();
+    }
     let mut cat_cfg = if args.offline {
         CatalogConfig::offline()
     } else {
@@ -107,13 +111,12 @@ pub fn build_flagship_host(args: &LaunchArgs) -> Result<GuapFlagshipHost, String
     if let Some(ref root) = args.workspace_root {
         cat_cfg.workspace_root = Some(root.clone());
     }
+    if router_cfg.target_profile != guap_catalog::TargetProfile::UsbForensics {
+        cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
+    }
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
 
-    let mut router_cfg = RouterConfig::default();
-    if let Some(ref sd) = args.state_dir {
-        router_cfg.state_dir = sd.clone();
-    }
     let router = Arc::new(
         RouterEngine::new(router_cfg, Arc::clone(&catalog), Arc::clone(&runbooks)).map_err(|e| e.to_string())?,
     );

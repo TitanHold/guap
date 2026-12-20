@@ -16,7 +16,7 @@ use chrono::Utc;
 use guap_catalog::{CatalogError, GuapToolTargetMetadata, SuiteCatalog, TargetContext, TargetProfile, ToolExecMode};
 use guap_export::{
     CustodyLeaf, CustodyManifest, ExportFormat, build_custody_manifest, hash_file_streaming, is_inside_root,
-    sha256_hex, sha512_hex, verify_custody_manifest_strict, write_custody_manifest_json,
+    sha256_hex, sha512_hex, verify_custody_manifest_strict,
 };
 use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode, RollbackSnapshot};
 use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary, find_runbook};
@@ -783,7 +783,8 @@ impl ActionCommand for RunRunbookMetaTool {
     }
 
     fn input_schema(&self) -> Value {
-        let ids: Vec<&str> = CORE_RUNBOOKS.iter().map(|r| r.id).collect();
+        let mut ids: Vec<&str> = CORE_RUNBOOKS.iter().map(|r| r.id).collect();
+        ids.push("usb_offline_triage");
         json!({
             "type": "object",
             "properties": {
@@ -803,15 +804,21 @@ impl ActionCommand for RunRunbookMetaTool {
     }
 
     fn execute(&self, args: &Value, dry_run: bool) -> Result<Value, McpToolError> {
+        let router = require_meta_router(&self.router)?;
         let rb_id = args
             .get("runbook_id")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing string 'runbook_id'".to_string()))?;
+        if router.target_profile() == TargetProfile::UsbForensics && rb_id != "usb_offline_triage" {
+            return Err(McpToolError::PolicyDenied(format!(
+                "SAFETY REFUSAL: runbook '{rb_id}' targets live host state and is disabled in UsbForensics mode (only 'usb_offline_triage' is permitted)."
+            )));
+        }
         if dry_run {
             return Ok(json!({ "dry_run": true, "would_run_runbook": rb_id }));
         }
         let persist = args.get("persist_report").and_then(Value::as_bool).unwrap_or(true);
-        require_meta_router(&self.router)?
+        router
             .run_runbook(rb_id, persist)
             .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))
     }

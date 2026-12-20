@@ -780,18 +780,58 @@ fn bound_tool_output_json(val: &Value, max_bytes: usize) -> String {
     if serialized.len() <= max_bytes {
         return serialized;
     }
-    // Leave headroom for the wrapper JSON object so the final tool message fits <= max_bytes.
-    let excerpt_budget = max_bytes.saturating_sub(128).max(64);
-    let mut end = serialized.len().min(excerpt_budget);
-    while end > 0 && !serialized.is_char_boundary(end) {
-        end -= 1;
+    let build = |end: usize| {
+        json!({
+            "truncated": true,
+            "original_bytes": serialized.len(),
+            "excerpt": &serialized[..end],
+        })
+        .to_string()
+    };
+    let empty = build(0);
+    if empty.len() >= max_bytes {
+        if empty.len() <= max_bytes {
+            return empty;
+        }
+        let minimal = json!({ "truncated": true }).to_string();
+        if minimal.len() <= max_bytes {
+            return minimal;
+        }
+        return if max_bytes >= 2 {
+            "{}".to_string()
+        } else {
+            String::new()
+        };
     }
-    json!({
-        "truncated": true,
-        "original_bytes": serialized.len(),
-        "excerpt": &serialized[..end],
-    })
-    .to_string()
+    // Binary-search the longest valid UTF-8 prefix whose JSON-escaped wrapper still fits <= max_bytes.
+    let mut lo = 0usize;
+    let mut hi = serialized.len().min(max_bytes);
+    while lo < hi {
+        let mid_raw = lo + (hi - lo).div_ceil(2);
+        let mut mid = mid_raw;
+        while mid > lo && !serialized.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
+            let mut next = mid_raw;
+            while next < hi && !serialized.is_char_boundary(next) {
+                next += 1;
+            }
+            if next == hi && !serialized.is_char_boundary(next) {
+                break;
+            }
+            mid = next;
+        }
+        if build(mid).len() <= max_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+            while hi > lo && !serialized.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
+    }
+    build(lo)
 }
 
 fn parse_tool_call_arguments(raw_args: Value) -> Result<Value, String> {
@@ -1406,12 +1446,25 @@ mod tests {
         assert!(parse_tool_call_arguments(json!("[1, 2, 3]")).is_err());
         assert_eq!(parse_tool_call_arguments(json!("{\"a\":1}")).unwrap(), json!({"a": 1}));
 
-        // 6. Oversized tool outputs are bounded strictly by UTF-8 bytes
+        // 6. Oversized tool outputs are bounded strictly by UTF-8 bytes even with heavy JSON escaping
         let huge = json!({ "blob": "🚀".repeat(5000) });
         let bounded = bound_tool_output_json(&huge, 512);
         assert!(bounded.len() <= 512, "bounded tool output was {} bytes", bounded.len());
         let parsed: Value = serde_json::from_str(&bounded).unwrap();
         assert_eq!(parsed["truncated"], json!(true));
+
+        let escaped = json!({ "blob": "\"\\\u{0007}".repeat(2000) });
+        for limit in [512, 96, 20, 2] {
+            let bounded_esc = bound_tool_output_json(&escaped, limit);
+            assert!(
+                bounded_esc.len() <= limit,
+                "escaped tool output exceeded {limit} bytes: {}",
+                bounded_esc.len()
+            );
+            let _: Value = serde_json::from_str(&bounded_esc).expect("bounded output must remain valid JSON");
+        }
+        let parsed_esc: Value = serde_json::from_str(&bound_tool_output_json(&escaped, 512)).unwrap();
+        assert_eq!(parsed_esc["truncated"], json!(true));
     }
 
     #[test]

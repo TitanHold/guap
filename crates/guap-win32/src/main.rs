@@ -104,6 +104,10 @@ fn default_host_config(dark_mode: bool) -> Win32TableHostConfig {
 type ProvidersAndActions = (Vec<Arc<dyn TableProvider>>, Vec<Arc<dyn ActionCommand>>);
 
 pub fn build_flagship_host(args: &LaunchArgs) -> anyhow::Result<GuapFlagshipHost> {
+    let mut router_cfg = RouterConfig::default();
+    if let Some(ref sd) = args.state_dir {
+        router_cfg.state_dir = sd.clone();
+    }
     let mut cat_cfg = if args.offline {
         CatalogConfig::offline()
     } else {
@@ -112,13 +116,12 @@ pub fn build_flagship_host(args: &LaunchArgs) -> anyhow::Result<GuapFlagshipHost
     if let Some(ref root) = args.workspace_root {
         cat_cfg.workspace_root = Some(root.clone());
     }
+    if router_cfg.target_profile != guap_catalog::TargetProfile::UsbForensics {
+        cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
+    }
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
 
-    let mut router_cfg = RouterConfig::default();
-    if let Some(ref sd) = args.state_dir {
-        router_cfg.state_dir = sd.clone();
-    }
     let router = Arc::new(RouterEngine::new(
         router_cfg,
         Arc::clone(&catalog),
@@ -133,6 +136,10 @@ pub fn build_win32_cockpit(args: &LaunchArgs) -> anyhow::Result<Win32CockpitWind
 }
 
 pub fn collect_providers_and_actions(args: &LaunchArgs) -> anyhow::Result<ProvidersAndActions> {
+    let mut router_cfg = RouterConfig::default();
+    if let Some(ref sd) = args.state_dir {
+        router_cfg.state_dir = sd.clone();
+    }
     let mut cat_cfg = if args.offline {
         CatalogConfig::offline()
     } else {
@@ -141,13 +148,12 @@ pub fn collect_providers_and_actions(args: &LaunchArgs) -> anyhow::Result<Provid
     if let Some(ref root) = args.workspace_root {
         cat_cfg.workspace_root = Some(root.clone());
     }
+    if router_cfg.target_profile != guap_catalog::TargetProfile::UsbForensics {
+        cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
+    }
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
 
-    let mut router_cfg = RouterConfig::default();
-    if let Some(ref sd) = args.state_dir {
-        router_cfg.state_dir = sd.clone();
-    }
     let router = Arc::new(RouterEngine::new(
         router_cfg,
         Arc::clone(&catalog),

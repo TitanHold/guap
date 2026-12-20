@@ -234,6 +234,7 @@ fn dry_run_preview_never_injects_confirm_destructive() {
         call_timeout: Duration::from_secs(2),
         prefer_suite_offline_flag: false,
         prefer_release_binaries: false,
+        rollback_dir: None,
     });
     let synth = live_cat
         .call_tool(
@@ -422,6 +423,7 @@ fn parses_target_metadata_from_metadata_json_and_filters_by_profile() {
         call_timeout: Duration::from_secs(2),
         prefer_suite_offline_flag: false,
         prefer_release_binaries: false,
+        rollback_dir: None,
     });
 
     let battery = cat.resolve_tool("sys2rust/hw_battery").unwrap();
@@ -476,6 +478,7 @@ fn ready_suite_validates_schema_before_spawning_and_preserves_32003_precedence()
         launch: sentinel_launch,
         supports_allow_mutating_flag: true,
         supports_offline_flag: true,
+        supports_rollback_dir: true,
         readonly_count: 0,
         mutating_count: 0,
     }];
@@ -619,6 +622,7 @@ fn ready_suite_validates_schema_before_spawning_and_preserves_32003_precedence()
         launch: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: true,
+        supports_rollback_dir: true,
         readonly_count: 0,
         mutating_count: 0,
     }];
@@ -751,6 +755,7 @@ for line in sys.stdin:
             }),
             supports_allow_mutating_flag: true,
             supports_offline_flag: false,
+            supports_rollback_dir: true,
             readonly_count: 0,
             mutating_count: 0,
         }];
@@ -858,6 +863,7 @@ for line in sys.stdin:
         }),
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         readonly_count: 4,
         mutating_count: 1,
     }];
@@ -974,6 +980,7 @@ fn conditional_write_args_return_policy_denied_before_schema_validation() {
         launch: sentinel_launch(),
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         readonly_count: 1,
         mutating_count: 0,
     };
@@ -1149,4 +1156,223 @@ fn known_suites_expected_tools_hint_matches_329_total() {
     assert_eq!(mail2mail.expected_tools_hint, 8);
     let total: usize = KNOWN_SUITES.iter().map(|s| s.expected_tools_hint).sum();
     assert_eq!(total, 329);
+}
+
+#[test]
+fn rollback_dir_forwarded_only_on_approved_mutating_call_and_rollback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rb_root = tmp.path().join("rollback_root");
+
+    let find_spec = |id: &str| {
+        KNOWN_SUITES
+            .iter()
+            .find(|s| s.suite_id == id)
+            .unwrap_or_else(|| panic!("missing KNOWN_SUITES entry '{id}'"))
+    };
+    assert!(!find_spec("forensics2rust").supports_rollback_dir);
+    for id in [
+        "sys2rust",
+        "net2rust",
+        "winctl2rust",
+        "fs2rust",
+        "chrome2rust",
+        "mail2rust",
+        "android2rust",
+        "robocopy2rust",
+        "mail2mail",
+    ] {
+        assert!(
+            find_spec(id).supports_rollback_dir,
+            "expected rollback_dir support for {id}"
+        );
+    }
+
+    let offline_cat = SuiteCatalog::discover(CatalogConfig::offline());
+    let sys_suite = offline_cat.get_suite("sys2rust").unwrap();
+    let forensics_suite = offline_cat.get_suite("forensics2rust").unwrap();
+
+    // Never passed on ReadOnly or DryRunPreview, nor for suites without supports_rollback_dir.
+    assert!(
+        !build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::ReadOnly, Some(&rb_root))
+            .iter()
+            .any(|f| f == "--rollback-dir")
+    );
+    assert!(
+        !build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::DryRunPreview, Some(&rb_root))
+            .iter()
+            .any(|f| f == "--rollback-dir")
+    );
+    assert!(
+        !build_downstream_extra_flags_with_rollback(
+            forensics_suite,
+            false,
+            ToolExecMode::ApprovedMutating,
+            Some(&rb_root)
+        )
+        .iter()
+        .any(|f| f == "--rollback-dir")
+    );
+    let expected_suite_dir = rb_root.join("sys2rust").to_string_lossy().into_owned();
+    let mut_flags =
+        build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::ApprovedMutating, Some(&rb_root));
+    assert_eq!(
+        mut_flags,
+        vec!["--allow-mutating", "--rollback-dir", expected_suite_dir.as_str()]
+    );
+
+    // End-to-end stdio mock verifying argv across ReadOnly, DryRunPreview, ApprovedMutating call, and guap/rollback.
+    let Some(py) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
+        .or_else(|| find_on_path("python3"))
+        .or_else(|| find_on_path("python"))
+    else {
+        return;
+    };
+    let script = tmp.path().join("mock_rb_dir_mcp.py");
+    fs::write(
+        &script,
+        r#"import json, sys
+flags = sys.argv[1:]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("id") == 2:
+        payload = {"flags": flags, "method": req.get("method")}
+        resp = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(payload)}],
+                "structuredContent": payload,
+                "isError": False,
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let suites = vec![DiscoveredSuite {
+        suite_id: "sys2rust".to_string(),
+        portal: "sys2rust".to_string(),
+        domain: "system".to_string(),
+        version: "0.1.0".to_string(),
+        description: "Mock rollback-dir stdio suite".to_string(),
+        availability: SuiteAvailability::Ready,
+        launch: Some(McpLaunchSpec {
+            program: py,
+            prefix_args: vec![script.display().to_string()],
+        }),
+        supports_allow_mutating_flag: true,
+        supports_offline_flag: false,
+        supports_rollback_dir: true,
+        readonly_count: 1,
+        mutating_count: 1,
+    }];
+    let tools = vec![
+        IndexedTool {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            tool_name: "ro_op".to_string(),
+            qualified_id: "sys2rust/ro_op".to_string(),
+            description: "RO".to_string(),
+            read_only: true,
+            destructive: false,
+            supports_dry_run_arg: false,
+            input_schema: json!({ "type": "object", "properties": {} }),
+            keywords: Vec::new(),
+            target_metadata: GuapToolTargetMetadata::default(),
+        },
+        IndexedTool {
+            suite_id: "sys2rust".to_string(),
+            portal: "sys2rust".to_string(),
+            domain: "system".to_string(),
+            tool_name: "mut_op".to_string(),
+            qualified_id: "sys2rust/mut_op".to_string(),
+            description: "Mut".to_string(),
+            read_only: false,
+            destructive: true,
+            supports_dry_run_arg: true,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "dry_run": { "type": "boolean" },
+                    "confirm_destructive": { "type": "boolean" }
+                }
+            }),
+            keywords: Vec::new(),
+            target_metadata: GuapToolTargetMetadata::default(),
+        },
+    ];
+    let live_cat = SuiteCatalog::finalize_indexes(
+        suites,
+        tools,
+        CatalogConfig {
+            rollback_dir: Some(rb_root.clone()),
+            ..CatalogConfig::default()
+        },
+    );
+
+    let ro = live_cat
+        .call_tool("sys2rust/ro_op", &json!({}), ToolExecMode::ReadOnly)
+        .unwrap();
+    assert_eq!(ro.payload["flags"], json!([]));
+    assert!(!rb_root.exists(), "ReadOnly must not create rollback_dir");
+
+    let dry = live_cat
+        .call_tool("sys2rust/mut_op", &json!({}), ToolExecMode::DryRunPreview)
+        .unwrap();
+    assert_eq!(dry.payload["flags"], json!(["--dry-run-only"]));
+
+    let live = live_cat
+        .call_tool("sys2rust/mut_op", &json!({}), ToolExecMode::ApprovedMutating)
+        .unwrap();
+    assert_eq!(
+        live.payload["flags"],
+        json!(["--allow-mutating", "--rollback-dir", expected_suite_dir])
+    );
+
+    let snap = guap_mcp::RollbackSnapshot::new("mut_op", "svc", json!({}), "restore", true);
+    let rb_dry = live_cat
+        .rollback_tool("sys2rust", &snap, ToolExecMode::DryRunPreview)
+        .unwrap();
+    assert_eq!(rb_dry.payload["flags"], json!(["--dry-run-only"]));
+
+    let rb_live = live_cat
+        .rollback_tool("sys2rust", &snap, ToolExecMode::ApprovedMutating)
+        .unwrap();
+    assert_eq!(
+        rb_live.payload["flags"],
+        json!(["--allow-mutating", "--rollback-dir", expected_suite_dir])
+    );
+}
+
+#[test]
+fn probe_command_succeeds_with_timeout_kills_hanging_child() {
+    let Some(py) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
+        .or_else(|| find_on_path("python3"))
+        .or_else(|| find_on_path("python"))
+    else {
+        return;
+    };
+    assert!(probe_command_succeeds_with_timeout(
+        &py,
+        &["-c", "import sys; sys.exit(0)"],
+        Duration::from_secs(3)
+    ));
+    assert!(!probe_command_succeeds_with_timeout(
+        &py,
+        &["-c", "import sys; sys.exit(1)"],
+        Duration::from_secs(3)
+    ));
+
+    let started = Instant::now();
+    assert!(!probe_command_succeeds_with_timeout(
+        &py,
+        &["-c", "import time; time.sleep(10)"],
+        Duration::from_millis(250),
+    ));
+    assert!(started.elapsed() < Duration::from_secs(3));
 }

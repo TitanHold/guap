@@ -39,6 +39,7 @@ pub struct SuiteSpec {
     pub python_script_fallback: Option<&'static str>,
     pub supports_allow_mutating_flag: bool,
     pub supports_offline_flag: bool,
+    pub supports_rollback_dir: bool,
     pub expected_tools_hint: usize,
 }
 
@@ -53,6 +54,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: true,
+        supports_rollback_dir: true,
         expected_tools_hint: 70,
     },
     SuiteSpec {
@@ -65,6 +67,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: true,
+        supports_rollback_dir: true,
         expected_tools_hint: 68,
     },
     SuiteSpec {
@@ -77,6 +80,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: false,
         supports_offline_flag: false,
+        supports_rollback_dir: false,
         expected_tools_hint: 45,
     },
     SuiteSpec {
@@ -89,6 +93,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         expected_tools_hint: 40,
     },
     SuiteSpec {
@@ -101,6 +106,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: true,
+        supports_rollback_dir: true,
         expected_tools_hint: 32,
     },
     SuiteSpec {
@@ -113,6 +119,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         expected_tools_hint: 29,
     },
     SuiteSpec {
@@ -125,6 +132,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         expected_tools_hint: 15,
     },
     SuiteSpec {
@@ -137,6 +145,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         expected_tools_hint: 13,
     },
     SuiteSpec {
@@ -149,6 +158,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: None,
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         expected_tools_hint: 9,
     },
     SuiteSpec {
@@ -161,6 +171,7 @@ pub const KNOWN_SUITES: &[SuiteSpec] = &[
         python_script_fallback: Some("mail2mcp.py"),
         supports_allow_mutating_flag: true,
         supports_offline_flag: false,
+        supports_rollback_dir: true,
         expected_tools_hint: 8,
     },
 ];
@@ -243,17 +254,53 @@ pub fn probe_mail2mail_runtime(offline: bool) -> Mail2MailRuntimeStatus {
     };
 
     let pywin32_available = if cfg!(windows) {
-        Command::new(&py_path)
-            .args(["-c", "import win32com.client"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        probe_command_succeeds_with_timeout(&py_path, &["-c", "import win32com.client"], Duration::from_secs(5))
     } else {
         false
     };
     evaluate_mail2mail_runtime(true, pywin32_available)
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn probe_command_succeeds_with_timeout(program: &Path, args: &[&str], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let prog = program.to_path_buf();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let child_res = Command::new(&prog)
+            .args(&owned_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Err(mpsc::SendError(Ok(mut orphan))) = tx.send(child_res) {
+            let _ = orphan.kill();
+            let _ = orphan.wait();
+        }
+    });
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Ok(Ok(mut child)) = rx.recv_timeout(remaining) else {
+        return false;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Execution mode for catalog discovery and downstream calls.
@@ -276,6 +323,9 @@ pub struct CatalogConfig {
     pub prefer_suite_offline_flag: bool,
     /// Prefer `target/release` suite MCP binaries over `target/debug` when both exist.
     pub prefer_release_binaries: bool,
+    /// Optional root directory for per-suite persistent rollback snapshot storage
+    /// (`--rollback-dir <root>/<suite_id>`, forwarded only on `ToolExecMode::ApprovedMutating`).
+    pub rollback_dir: Option<PathBuf>,
 }
 
 impl Default for CatalogConfig {
@@ -286,6 +336,7 @@ impl Default for CatalogConfig {
             call_timeout: Duration::from_secs(15),
             prefer_suite_offline_flag: false,
             prefer_release_binaries: cfg!(not(debug_assertions)),
+            rollback_dir: None,
         }
     }
 }
@@ -298,6 +349,7 @@ impl CatalogConfig {
             call_timeout: Duration::from_secs(5),
             prefer_suite_offline_flag: true,
             prefer_release_binaries: false,
+            rollback_dir: None,
         }
     }
 }
@@ -350,6 +402,8 @@ pub struct DiscoveredSuite {
     pub launch: Option<McpLaunchSpec>,
     pub supports_allow_mutating_flag: bool,
     pub supports_offline_flag: bool,
+    #[serde(default)]
+    pub supports_rollback_dir: bool,
     pub readonly_count: usize,
     pub mutating_count: usize,
 }
@@ -943,10 +997,20 @@ fn probe_suite_tools_cli(launch: &McpLaunchSpec, timeout: Duration) -> Result<Ve
     Err("expected JSON array or { tools: [...] }".to_string())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_downstream_extra_flags(
     suite: &DiscoveredSuite,
     prefer_suite_offline_flag: bool,
     exec_mode: ToolExecMode,
+) -> Vec<String> {
+    build_downstream_extra_flags_with_rollback(suite, prefer_suite_offline_flag, exec_mode, None)
+}
+
+fn build_downstream_extra_flags_with_rollback(
+    suite: &DiscoveredSuite,
+    prefer_suite_offline_flag: bool,
+    exec_mode: ToolExecMode,
+    rollback_root: Option<&Path>,
 ) -> Vec<String> {
     let mut extra_flags: Vec<String> = Vec::new();
     if prefer_suite_offline_flag && suite.supports_offline_flag {
@@ -964,6 +1028,13 @@ fn build_downstream_extra_flags(
                 extra_flags.push("--allow-mutating".to_string());
             }
         }
+    }
+    if exec_mode == ToolExecMode::ApprovedMutating
+        && suite.supports_rollback_dir
+        && let Some(root) = rollback_root
+    {
+        extra_flags.push("--rollback-dir".to_string());
+        extra_flags.push(root.join(&suite.suite_id).to_string_lossy().into_owned());
     }
     extra_flags
 }

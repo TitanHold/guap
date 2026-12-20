@@ -322,7 +322,12 @@ impl SuiteCatalog {
             .as_ref()
             .ok_or_else(|| CatalogError::SuiteBinaryUnavailable(suite.suite_id.clone()))?;
 
-        let extra_flags = build_downstream_extra_flags(suite, self.config.prefer_suite_offline_flag, exec_mode);
+        let extra_flags = build_downstream_extra_flags_with_rollback(
+            suite,
+            self.config.prefer_suite_offline_flag,
+            exec_mode,
+            self.config.rollback_dir.as_deref(),
+        );
 
         let payload_res = invoke_mcp_stdio_call(
             launch,
@@ -436,7 +441,12 @@ impl SuiteCatalog {
             .launch
             .as_ref()
             .ok_or_else(|| CatalogError::SuiteBinaryUnavailable(suite.suite_id.clone()))?;
-        let extra_flags = build_downstream_extra_flags(suite, self.config.prefer_suite_offline_flag, exec_mode);
+        let extra_flags = build_downstream_extra_flags_with_rollback(
+            suite,
+            self.config.prefer_suite_offline_flag,
+            exec_mode,
+            self.config.rollback_dir.as_deref(),
+        );
         let params = match exec_mode {
             ToolExecMode::DryRunPreview => json!({
                 "snapshot": snapshot,
@@ -589,6 +599,7 @@ impl SuiteCatalog {
                 launch,
                 supports_allow_mutating_flag: spec.supports_allow_mutating_flag,
                 supports_offline_flag: spec.supports_offline_flag,
+                supports_rollback_dir: spec.supports_rollback_dir,
                 readonly_count: 0,
                 mutating_count: 0,
             });
@@ -620,6 +631,7 @@ impl SuiteCatalog {
                 launch: None,
                 supports_allow_mutating_flag: spec.supports_allow_mutating_flag,
                 supports_offline_flag: spec.supports_offline_flag,
+                supports_rollback_dir: spec.supports_rollback_dir,
                 readonly_count: 0,
                 mutating_count: 0,
             });
