@@ -1947,7 +1947,7 @@ mod tests {
         ])
         .unwrap();
         let err = run_cli(&rb7_missing_ev).expect_err("rb7 without --evidence-root must fail");
-        assert!(err.to_string().contains("--evidence-root"), "got: {err}");
+        assert!(err.to_string().contains("--evidence-root"));
 
         // 2. bundle create rejects --out inside --evidence-root even without --custody-dir
         let bundle_inside = evidence_root.join("bundle_out");
@@ -1966,7 +1966,7 @@ mod tests {
         ])
         .unwrap();
         let err = run_cli(&bad_bundle_cli).expect_err("bundle --out inside evidence root must fail");
-        assert!(err.to_string().contains("Write separation violation"), "got: {err}");
+        assert!(err.to_string().contains("Write separation violation"));
 
         // 3. probe_mount_is_readonly fails closed when /proc/mounts cannot be read (non-empty check)
         assert!(!parse_proc_mounts_readonly(&evidence_root, ""));
