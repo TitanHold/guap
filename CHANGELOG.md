@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to **`guap`** are documented in this file.
-Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY.M.D+<h4 >`).
+Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4>` Git tags; Cargo SemVer `YYYY.M.D+<h4>`).
 
 ## [Unreleased]
 
@@ -14,7 +14,7 @@ Releases follow GUAP Policy G10 (`YYYY.MM.DD-<h4 >` Git tags; Cargo SemVer `YYYY
   - Added `guap approvals rollback <card_id> [--dry-run] [--json]` CLI subcommand.
 - **Cockpit Approval & 1-Click Undo Wiring (`guap-router`, `guap-win32`, `guap-iced`)**: Wired `GuapFlagshipHost::approve_mutating_card()` and `undo_executed_card()` (`RollbackCardGuiAction` in `RouterEngine::gui_operator_actions()`, strictly excluded from the 6 LLM meta-tools) with `-32003` `UsbForensics` lockout and error-code mapping.
 - **`guap_find_tools` `available_only` Filter**: Added `available_only` boolean parameter to `guap_find_tools` while keeping all 6 compact meta-tools strictly under the `< 4,800`-byte token budget.
-- **Automated Security Scanning & CI Hardening**: Added `.github/workflows/codeql.yml` (CodeQL analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4 >`) tags with protected `release-approval` environments.
+- **Automated Security Scanning & CI Hardening**: Added `.github/workflows/codeql.yml` (CodeQL analysis for Rust and GitHub Actions), enforced `cargo-deny` (`advisories bans licenses sources`), and aligned `.github/workflows/release.yml` to Policy G10 (`YYYY.MM.DD-<h4>`) tags with protected `release-approval` environments.
 - **Canonical MSRV & Tool Split Parity**: Standardized workspace MSRV to Rust `1.89` (`edition = "2024"`) and aligned federated tool classification across all 10 domain suites (`250` read-only + `79` mutating = `329` MCP tools).
 
 ## [0.1.0] - 2026-11-27
