@@ -15,7 +15,7 @@ ShortDescription: Pure-Rust single-machine offline AI and IT administration appl
 Description: >-
   GUAP (Generalized Utility & Administration Platform) is a single-machine, pure-Rust offline AI
   and human IT administration appliance unifying 10 GUAP domain suites (329 MCP tools) behind
-  6 deterministic runbooks, a 6-meta-tool lazy MCP router, SQLite human Approval Cards,
+  7 deterministic runbooks, a 6-meta-tool lazy MCP router, SQLite human Approval Cards,
   SHA-256/512 Merkle custody receipts, loopback-only llama-server inference, and dual Win32/Iced consoles.
 Moniker: guap
 Tags:

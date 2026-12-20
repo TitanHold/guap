@@ -187,7 +187,7 @@ jobs:
           libxcb-xfixes0-dev
 
     - name: Install cargo-llvm-cov
-      uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # install-action
+      uses: taiki-e/install-action@4a39058cbe4cba343b6542e029a11ebc3e723a58 # cargo-llvm-cov
       with:
         tool: cargo-llvm-cov
 

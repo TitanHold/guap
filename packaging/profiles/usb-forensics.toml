@@ -24,7 +24,7 @@ require_dry_run_before_stage = false
 evidence_root = "/mnt/evidence"
 custody_dir = "/custody"
 require_readonly_mount = true
-required_mount_flags = ["ro", "noexec", "nosuid", "nodev"]
+required_mount_flags = ["ro", "noatime", "noexec", "nosuid", "nodev"]
 enforce_write_separation = true
 block_device_write_protect = true
 

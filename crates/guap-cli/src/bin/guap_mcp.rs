@@ -92,7 +92,7 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
     if let Ok(exe_path) = std::env::current_exe()
         && let Some(exe_dir) = exe_path.parent()
     {
-        enforce_portable_forensic_lock(exe_dir, requested_profile)?;
+        guap_router::enforce_portable_forensic_lock(exe_dir, requested_profile)?;
     }
     let mut router_cfg = RouterConfig {
         target_profile: requested_profile,
@@ -110,33 +110,6 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
     let router = Arc::new(RouterEngine::new(router_cfg, catalog, runbooks)?);
     let registry = RouterEngine::build_mcp_registry(router);
     registry.serve_stdio()
-}
-
-fn enforce_portable_forensic_lock(exe_dir: &std::path::Path, requested_profile: TargetProfile) -> anyhow::Result<()> {
-    if !exe_dir.join("guap-portable.marker").is_file() {
-        return Ok(());
-    }
-    let info_path = exe_dir.join("portable-info.json");
-    if let Ok(raw) = std::fs::read_to_string(&info_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-    {
-        let locked = val
-            .get("forensic_lock")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-            || val
-                .get("target_profile")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|p| p.eq_ignore_ascii_case("usb-forensics"));
-        if locked && requested_profile != TargetProfile::UsbForensics {
-            anyhow::bail!(
-                "Safety Refusal: portable bundle at '{}' is forensic-locked to UsbForensics and cannot be downgraded to {:?}",
-                exe_dir.display(),
-                requested_profile
-            );
-        }
-    }
-    Ok(())
 }
 
 fn validate_state_dir(state_dir: &std::path::Path, protected_roots: &[PathBuf]) -> anyhow::Result<()> {
@@ -216,7 +189,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost).is_err());
-        assert!(enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics).is_ok());
+        assert!(guap_router::enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost).is_err());
+        assert!(guap_router::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics).is_ok());
     }
 }

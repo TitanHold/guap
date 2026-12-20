@@ -52,7 +52,7 @@ fn exe_name(base: &str) -> String {
     any(target_os = "linux", target_os = "android"),
     any(target_arch = "aarch64", target_arch = "arm")
 ))]
-const UNIX_O_NOFOLLOW: i32 = 0x10000;
+const UNIX_O_NOFOLLOW: i32 = 0x8000;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),

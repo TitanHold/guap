@@ -262,14 +262,15 @@ impl UsbOfflineTriageRunbook {
             }
         }
 
+        let mut success = true;
         if let Some(cat) = catalog {
             let args = json!({ "source_path": system_hive.to_string_lossy() });
-            self.invoke_parser_tool(cat, "parse_sys_hives", "forensics2rust/hive.offline", &args, &mut logs);
+            success = self.invoke_parser_tool(cat, "parse_sys_hives", "forensics2rust/hive.offline", &args, &mut logs);
         }
 
         StepResult {
             step_name: "parse_sys_hives",
-            success: true,
+            success,
             logs,
         }
     }
@@ -313,16 +314,17 @@ impl UsbOfflineTriageRunbook {
             evtx_dir.display()
         ));
 
+        let mut success = true;
         if evtx_count > 0
             && let Some(cat) = catalog
         {
             let args = json!({ "source_path": evtx_dir.to_string_lossy() });
-            self.invoke_parser_tool(cat, "audit_event_logs", "forensics2rust/evtx.all", &args, &mut logs);
+            success = self.invoke_parser_tool(cat, "audit_event_logs", "forensics2rust/evtx.all", &args, &mut logs);
         }
 
         StepResult {
             step_name: "audit_event_logs",
-            success: true,
+            success,
             logs,
         }
     }
@@ -336,6 +338,7 @@ impl UsbOfflineTriageRunbook {
         let mut logs = vec!["Step 4: Extracting browser forensic artifacts...".to_string()];
         let mut artifacts_found = 0usize;
 
+        let mut success = true;
         let users_dir = self.context.evidence_root.join("Users");
         if users_dir.is_dir()
             && let Ok(entries) = fs::read_dir(&users_dir)
@@ -355,7 +358,7 @@ impl UsbOfflineTriageRunbook {
                         logs.push(format!("Indexed offline browser artifact: {}", db.display()));
                         if let Some(cat) = catalog {
                             let args = json!({ "path": db.to_string_lossy() });
-                            self.invoke_parser_tool(
+                            success &= self.invoke_parser_tool(
                                 cat,
                                 "extract_browser",
                                 "chrome2rust/chrome2rust_unified_history",
@@ -376,7 +379,7 @@ impl UsbOfflineTriageRunbook {
 
         StepResult {
             step_name: "extract_browser",
-            success: true,
+            success,
             logs,
         }
     }
@@ -493,19 +496,21 @@ impl UsbOfflineTriageRunbook {
         tool_id: &str,
         args: &Value,
         logs: &mut Vec<String>,
-    ) {
+    ) -> bool {
         if catalog.resolve_tool(tool_id).is_err() {
             logs.push(format!("Parser tool '{tool_id}' not registered in catalog; skipped."));
-            return;
+            return true;
         }
         match catalog.call_tool(tool_id, args, ToolExecMode::ReadOnly) {
             Ok(outcome) => {
                 let tag = if outcome.simulated { "simulated" } else { "live" };
                 logs.push(format!("Parsed via {} ({tag})", outcome.qualified_id));
                 self.parsed_payloads.entry(step_name).or_default().push(outcome.payload);
+                true
             }
             Err(err) => {
-                logs.push(format!("Parser '{tool_id}' degraded: {err}"));
+                logs.push(format!("ERROR: Parser '{tool_id}' failed (degraded): {err}"));
+                false
             }
         }
     }

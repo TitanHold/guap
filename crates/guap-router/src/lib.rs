@@ -281,6 +281,65 @@ pub fn default_state_dir() -> PathBuf {
         .join("state")
 }
 
+/// Enforces portable-bundle forensic lock policy when `guap-portable.marker` is present next to the binary.
+///
+/// Fails closed if `portable-info.json` is missing, unreadable, invalid JSON, lacks a valid boolean
+/// `forensic_lock` field, or declares an invalid `target_profile` value.
+pub fn enforce_portable_forensic_lock(exe_dir: &Path, requested_profile: TargetProfile) -> Result<(), RouterError> {
+    if !exe_dir.join("guap-portable.marker").is_file() {
+        return Ok(());
+    }
+    let info_path = exe_dir.join("portable-info.json");
+    let raw = fs::read_to_string(&info_path).map_err(|err| {
+        RouterError::PolicyDenied(format!(
+            "portable bundle at '{}' contains guap-portable.marker but '{}' is missing or unreadable ({err})",
+            exe_dir.display(),
+            info_path.display()
+        ))
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|err| {
+        RouterError::PolicyDenied(format!(
+            "portable bundle at '{}' has invalid JSON in '{}': {err}",
+            exe_dir.display(),
+            info_path.display()
+        ))
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        RouterError::PolicyDenied(format!(
+            "portable bundle at '{}' has non-object '{}' metadata",
+            exe_dir.display(),
+            info_path.display()
+        ))
+    })?;
+    let forensic_lock_flag = obj.get("forensic_lock").and_then(Value::as_bool).ok_or_else(|| {
+        RouterError::PolicyDenied(format!(
+            "portable bundle at '{}' is missing a valid boolean 'forensic_lock' field in '{}'",
+            exe_dir.display(),
+            info_path.display()
+        ))
+    })?;
+    let profile_is_usb = match obj.get("target_profile") {
+        None => false,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("usb-forensics") => true,
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("live-host") => false,
+        Some(_) => {
+            return Err(RouterError::PolicyDenied(format!(
+                "portable bundle at '{}' has invalid 'target_profile' in '{}'",
+                exe_dir.display(),
+                info_path.display()
+            )));
+        }
+    };
+    if (forensic_lock_flag || profile_is_usb) && requested_profile != TargetProfile::UsbForensics {
+        return Err(RouterError::PolicyDenied(format!(
+            "portable bundle at '{}' is forensic-locked to UsbForensics and cannot be downgraded to {:?}",
+            exe_dir.display(),
+            requested_profile
+        )));
+    }
+    Ok(())
+}
+
 pub struct RouterEngine {
     config: RouterConfig,
     catalog: Arc<SuiteCatalog>,

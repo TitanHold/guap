@@ -1919,6 +1919,82 @@ fn usb_forensics_denies_reject_card_and_job_approval_enable_and_validates_actor(
 }
 
 #[test]
+fn enforce_portable_forensic_lock_fails_closed_on_missing_or_invalid_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bundle = tmp.path();
+
+    // No marker -> unrestricted
+    assert!(crate::enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost).is_ok());
+
+    // Marker present without portable-info.json -> fail closed
+    fs::write(bundle.join("guap-portable.marker"), b"guap-portable\n").unwrap();
+    assert!(matches!(
+        crate::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics),
+        Err(RouterError::PolicyDenied(_))
+    ));
+
+    // Invalid JSON -> fail closed
+    let info_path = bundle.join("portable-info.json");
+    fs::write(&info_path, b"{not json").unwrap();
+    assert!(matches!(
+        crate::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics),
+        Err(RouterError::PolicyDenied(_))
+    ));
+
+    // Non-object JSON, missing forensic_lock, non-boolean forensic_lock, invalid target_profile -> fail closed
+    for bad in [
+        "[]",
+        "{}",
+        r#"{"target_profile":"live-host"}"#,
+        r#"{"target_profile":"live-host","forensic_lock":"false"}"#,
+        r#"{"target_profile":"live-host","forensic_lock":null}"#,
+        r#"{"target_profile":"unknown-profile","forensic_lock":false}"#,
+    ] {
+        fs::write(&info_path, bad).unwrap();
+        assert!(
+            matches!(
+                crate::enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost),
+                Err(RouterError::PolicyDenied(_))
+            ),
+            "expected PolicyDenied for {bad}"
+        );
+    }
+
+    // Valid live-host unlocked bundle permits both profiles
+    fs::write(&info_path, r#"{"target_profile":"live-host","forensic_lock":false}"#).unwrap();
+    assert!(crate::enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost).is_ok());
+    assert!(crate::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics).is_ok());
+
+    // target_profile=usb-forensics locks even if forensic_lock is false
+    fs::write(
+        &info_path,
+        r#"{"target_profile":"usb-forensics","forensic_lock":false}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        crate::enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    assert!(crate::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics).is_ok());
+
+    // forensic_lock=true locks regardless of target_profile
+    fs::write(&info_path, r#"{"target_profile":"live-host","forensic_lock":true}"#).unwrap();
+    assert!(matches!(
+        crate::enforce_portable_forensic_lock(bundle, TargetProfile::LiveHost),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    assert!(crate::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics).is_ok());
+
+    // Unreadable portable-info.json (directory) -> fail closed
+    fs::remove_file(&info_path).unwrap();
+    fs::create_dir(&info_path).unwrap();
+    assert!(matches!(
+        crate::enforce_portable_forensic_lock(bundle, TargetProfile::UsbForensics),
+        Err(RouterError::PolicyDenied(_))
+    ));
+}
+
+#[test]
 fn router_hardens_rollback_snapshot_auth_runbook_export_root_and_usb_job_run() {
     let tmp = tempfile::tempdir().unwrap();
     let evidence_root = tmp.path().join("evidence");

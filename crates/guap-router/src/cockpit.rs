@@ -263,7 +263,7 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
         if let Some(expr) = &query.filter_expr
             && !expr.trim().is_empty()
         {
-            cmd.push_str(&format!(" --filter \"{}\"", expr.replace('"', "\\\"")));
+            cmd.push_str(&format!(" --filter \"{}\"", escape_cli_arg(expr)));
         }
         if let TargetEnvironment::UsbForensics {
             evidence_root,
@@ -271,7 +271,9 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
         } = target
         {
             cmd.push_str(&format!(
-                " --profile usb-forensics --evidence-root \"{evidence_root}\" --custody-dir \"{custody_dir}\""
+                " --profile usb-forensics --evidence-root \"{}\" --custody-dir \"{}\"",
+                escape_cli_arg(evidence_root),
+                escape_cli_arg(custody_dir),
             ));
         }
         cmd
@@ -438,6 +440,10 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
             Err(err) => Some(Err(err.to_string())),
         }
     }
+}
+
+fn escape_cli_arg(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn tokenize_cli(raw: &str) -> Result<Vec<String>, String> {
@@ -743,5 +749,32 @@ mod tests {
             host.parse_cli_into_state(r#"guap status --filter "pid > 1000"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn build_cli_preview_escapes_backslashes_and_quotes_and_roundtrips_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+        let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
+        let router =
+            Arc::new(RouterEngine::new(RouterConfig::ephemeral(tmp.path().to_path_buf()), catalog, runbooks).unwrap());
+        let mut host = GuapFlagshipHost::new(Arc::clone(router.catalog()), Arc::clone(router.runbooks()), router);
+
+        let filter = r#"path contains "C:\Evidence\CASE""#;
+        let query = GuapQuery {
+            filter_expr: Some(filter.to_string()),
+            ..GuapQuery::new()
+        };
+        let target = TargetEnvironment::UsbForensics {
+            evidence_root: r#"E:\Case "Alpha""#.to_string(),
+            custody_dir: r#"F:\Custody\Out"#.to_string(),
+        };
+        let preview = host.build_cli_preview("catalog.suites", &query, &target);
+        assert!(preview.contains(r#"--filter "path contains \"C:\\Evidence\\CASE\"""#));
+        assert!(preview.contains(r#"--evidence-root "E:\\Case \"Alpha\"""#));
+        assert!(preview.contains(r#"--custody-dir "F:\\Custody\\Out""#));
+
+        let (_, parsed_query, _) = host.parse_cli_into_state(&preview).unwrap();
+        assert_eq!(parsed_query.filter_expr.as_deref(), Some(filter));
     }
 }
