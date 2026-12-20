@@ -23,6 +23,7 @@ use thiserror::Error;
 
 pub const DEFAULT_LLAMA_ENDPOINT: &str = "http://127.0.0.1:9931/v1/chat/completions";
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOOL_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_LLAMA_STDERR_BYTES: usize = 16 * 1024;
 const IO_POLL_SLICE: Duration = Duration::from_millis(250);
@@ -333,6 +334,9 @@ fn http_request(
     let mut chunk = [0u8; 4096];
     let mut headers_parsed = false;
     let mut expected_total: Option<usize> = None;
+    let mut error_cap: Option<usize> = None;
+    let mut error_body_capped = false;
+    let mut error_truncated = false;
     loop {
         if is_shutdown_requested() {
             return Err(LlmError::Interrupted);
@@ -354,6 +358,12 @@ fn http_request(
                 if !headers_parsed && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                     headers_parsed = true;
                     let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
+                    let status_code = hdr_str
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|s| s.parse::<u16>().ok());
+                    let is_error_status = status_code.is_some_and(|code| !(200..300).contains(&code));
                     let mut is_chunked = false;
                     let mut content_length: Option<usize> = None;
                     for line in hdr_str.lines().skip(1) {
@@ -374,8 +384,22 @@ fn http_request(
                             content_length = Some(parsed_cl);
                         }
                     }
-                    // RFC 9112 §6.3: Transfer-Encoding: chunked overrides Content-Length.
-                    if !is_chunked && let Some(cl) = content_length {
+                    if is_error_status {
+                        let cap = hdr_end.saturating_add(4).saturating_add(MAX_HTTP_ERROR_BODY_BYTES);
+                        error_cap = Some(cap);
+                        if !is_chunked && let Some(cl) = content_length {
+                            let total = hdr_end.checked_add(4).and_then(|v| v.checked_add(cl));
+                            if total.is_none_or(|t| t > cap) {
+                                expected_total = Some(cap);
+                                error_body_capped = true;
+                            } else {
+                                expected_total = total;
+                            }
+                        } else {
+                            error_body_capped = true;
+                        }
+                    } else if !is_chunked && let Some(cl) = content_length {
+                        // RFC 9112 §6.3: Transfer-Encoding: chunked overrides Content-Length.
                         let total = hdr_end
                             .checked_add(4)
                             .and_then(|v| v.checked_add(cl))
@@ -387,6 +411,15 @@ fn http_request(
                         }
                         expected_total = Some(total);
                     }
+                }
+                if let Some(cap) = error_cap
+                    && raw.len() >= cap
+                {
+                    raw.truncate(cap);
+                    if error_body_capped {
+                        error_truncated = true;
+                    }
+                    break;
                 }
                 if let Some(total) = expected_total
                     && raw.len() >= total
@@ -419,7 +452,8 @@ fn http_request(
         }
     }
 
-    if let Some(total) = expected_total
+    if !error_truncated
+        && let Some(total) = expected_total
         && raw.len() < total
     {
         return Err(LlmError::MalformedResponse(format!(
@@ -428,10 +462,10 @@ fn http_request(
         )));
     }
 
-    parse_http_response(&raw)
+    parse_http_response(&raw, error_truncated)
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), LlmError> {
+fn parse_http_response(raw: &[u8], error_truncated: bool) -> Result<(u16, Vec<u8>), LlmError> {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -449,16 +483,24 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), LlmError> {
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| LlmError::MalformedResponse(format!("invalid status line '{status_line}'")))?;
 
+    if error_truncated {
+        let end = body_bytes.len().min(MAX_HTTP_ERROR_BODY_BYTES);
+        return Ok((status_code, body_bytes[..end].to_vec()));
+    }
+
     let is_chunked = lines.any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
 
-    let decoded = if is_chunked {
+    let mut decoded = if is_chunked {
         decode_chunked_body(body_bytes)?
     } else {
         body_bytes.to_vec()
     };
+    if !(200..300).contains(&status_code) && decoded.len() > MAX_HTTP_ERROR_BODY_BYTES {
+        decoded.truncate(MAX_HTTP_ERROR_BODY_BYTES);
+    }
     Ok((status_code, decoded))
 }
 
@@ -468,8 +510,8 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, LlmError> {
     while let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") {
         let len_str = String::from_utf8_lossy(&input[..crlf]);
         let hex_part = len_str.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() {
-            return Err(LlmError::MalformedResponse("empty chunk size".to_string()));
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(LlmError::MalformedResponse(format!("invalid chunk size '{hex_part}'")));
         }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| LlmError::MalformedResponse(format!("invalid chunk size '{hex_part}'")))?;
@@ -1261,13 +1303,38 @@ mod tests {
 
     #[test]
     fn http_client_guards_overflow_chunked_truncation_deadlines_and_tool_bounds() {
-        // 1. Chunked decoder rejects truncated stream missing terminal 0\r\n, accepts valid stream
+        // 1. Chunked decoder rejects truncated stream missing terminal 0\r\n and signed/non-hex sizes, accepts valid stream
         assert!(decode_chunked_body(b"5\r\nhello\r\n").is_err());
         assert!(decode_chunked_body(b"5\r\nhello").is_err());
+        assert!(decode_chunked_body(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"-1\r\n\r\n0\r\n\r\n").is_err());
         assert_eq!(
             decode_chunked_body(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
             b"hello world"
         );
+
+        // 1b. Non-2xx HTTP error bodies are capped at MAX_HTTP_ERROR_BODY_BYTES (64 KiB)
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let h = thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    drain_http_request(&mut s);
+                    let body = vec![b'E'; MAX_HTTP_ERROR_BODY_BYTES + 4096];
+                    let hdr = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes());
+                    let _ = s.write_all(&body);
+                }
+            });
+            let url = parse_loopback_http_url(&format!("http://127.0.0.1:{port}/v1/models")).unwrap();
+            let (status, body) = http_request("GET", &url, None, Duration::from_secs(2)).unwrap();
+            assert_eq!(status, 500);
+            assert_eq!(body.len(), MAX_HTTP_ERROR_BODY_BYTES);
+            h.join().unwrap();
+        }
 
         // 2. Content-Length overflow (usize::MAX) and oversized Content-Length are rejected without panic
         {

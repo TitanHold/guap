@@ -78,8 +78,8 @@ fi
 echo "[+] Generating out-of-bundle checksums (SHA-256 / SHA-512) and SBOM..."
 (
   cd "${DIST_DIR}"
-  find . -type f ! -path './state/*' | sort | xargs sha256sum > "${DIST_PARENT}/guap-usb-forensics.SHA256SUMS.txt"
-  find . -type f ! -path './state/*' | sort | xargs sha512sum > "${DIST_PARENT}/guap-usb-forensics.SHA512SUMS.txt"
+  find . -type f ! -path './state/*' -print0 | sort -z | xargs -0 sha256sum > "${DIST_PARENT}/guap-usb-forensics.SHA256SUMS.txt"
+  find . -type f ! -path './state/*' -print0 | sort -z | xargs -0 sha512sum > "${DIST_PARENT}/guap-usb-forensics.SHA512SUMS.txt"
 )
 cargo tree --manifest-path "${REPO_ROOT}/Cargo.toml" --workspace --locked > "${DIST_PARENT}/guap-usb-forensics.SBOM-crates.txt"
 

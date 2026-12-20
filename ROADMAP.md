@@ -53,7 +53,7 @@ The roadmap extends GUAP to operate seamlessly across two deterministic operatio
 
 Designed for active workstations and servers undergoing triage or authorized maintenance:
 
-- **Volatile State & Native APIs:** Queries active TCP/UDP sockets, ETW trace sessions, running processes, loaded drivers, Windows Services / systemd units, and registry/system configuration via Win32/WMI/COM (Windows) and POSIX/procfs/sysfs (Linux/macOS).
+- **Volatile State & Native APIs:** Queries active TCP/UDP sockets, ETW trace sessions, running processes, loaded drivers, Windows Services / systemd units, and registry/system configuration via Win32/WMI/COM (Windows) and POSIX/procfs/sysfs (Linux; macOS is currently unsupported and untested in CI).
 - **Deterministic Remediation & Compensating Rollback:** Executes `guap-runbooks` workflows. Mutating tools (`79`) execute a `dry_run` preview first and create a `pending` SQLite **Approval Card** (`guap approvals approve <card_id>`) before committing host state changes, while restorable `executed` cards support human-only compensating rollback (`guap approvals rollback <card_id> [--dry-run] [--json]` or Cockpit `1-Click Undo`).
 - **Offline AI Assistance:** Connects `guap-llm` exclusively to loopback addresses (`127.0.0.1`, `localhost`, `::1`) running a local `llama-server`.
 - **Graceful Degradation:** Falls back to unprivileged diagnostic checks when administrative elevation (UAC/root) is unavailable.
@@ -107,7 +107,7 @@ Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu
 
 ## 3. Cross-Suite Live-Host vs. Live-Boot-USB Capability Matrix
 
-GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 domain suites**, verified by **`guap-kit`** (`5` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `396` checks, `56` R4 rules):
+GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 domain suites**, verified by **`guap-kit`** (`6` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `396` checks, `56` R4 rules):
 
 | Suite | MCP Tools | Read-Only | Mutating | `live-host` Mode | `usb-forensics` Mode (Planned) | Policy Refusal (`usb-forensics`) |
 | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -162,17 +162,17 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 
 ### Phase 2: `usb-forensics` Profile, Policy Locks & Custody Chaining
 - [x] Enforce `PolicyMode::ReadOnlyOnly` in `guap-mcp` and `guap-router` when `--profile usb-forensics` is active, returning JSON-RPC `-32003` for `guap_stage_fix`, `guap_manage_schedule`, and mutating suite actions.
-- [ ] Add runtime verification confirming read-only mount flags (`ro,noexec,nosuid,nodev`) on `--evidence-root`.
+- [x] Add runtime verification confirming read-only mount flags (`ro,noatime,nodev,noexec,nosuid`) on `--evidence-root` (via `/proc/mounts` on Linux; `FILE_READ_ONLY_VOLUME` + `IOCTL_DISK_IS_WRITABLE` via `guap-volume` on Windows).
 - [x] Add write-separation checks in `guap-cli` preventing `--custody-dir` from overlapping with `--evidence-root`.
 - [x] Integrate pre-boot to post-boot dual SHA-256 + SHA-512 Merkle chain linking via `guap custody chain` and `guap custody verify`.
 
 ### Phase 3: Live-Boot-USB Bundle, Runbook #7 & `guap-e2e` Verification
 - [x] Implement Runbook #7 (`usb_offline_triage`) in `guap-runbooks` (`verify_mounts` -> `parse_sys_hives` -> `audit_event_logs` -> `extract_browser` -> `generate_manifest`).
-- [x] Implement edge-case status reporting (`VOLUME_ENCRYPTED`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`). Note: `VOLUME_ENCRYPTED` is currently raised when the SYSTEM hive is missing; no BitLocker/LUKS/FileVault check exists yet.
+- [x] Implement edge-case status reporting (`SYSTEM_HIVE_MISSING`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`). Note: `SYSTEM_HIVE_MISSING` is raised when the SYSTEM hive is missing; no BitLocker/LUKS/FileVault detection (`VOLUME_ENCRYPTED`) exists yet.
 - [x] Make Runbook #7's hive, event log and browser steps call real parsers instead of file-existence checks.
 - [x] Extend `guap bundle create --profile usb-forensics` and `guap bundle verify` with `live-host.toml` / `usb-forensics.toml` profile layouts.
 - [ ] Update `guap-iced` and `guap-win32` to display active profile badges and `RO PASS` / `RW ALERT` mount indicators.
-- [ ] Add Tier-4 `guap-e2e` verification checks for catalog parity (`329` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
+- [x] Add Tier-4 `guap-e2e` verification checks for catalog parity (`329` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
 
 ---
 
@@ -215,6 +215,8 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
   ]
 }
 ```
+
+> Note: `"macos"` is retained in the `supported_os` schema enum for compatibility, but macOS is currently unsupported and untested in CI.
 
 ### Planned `usb-forensics` CLI Commands
 

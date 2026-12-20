@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use guap_catalog::{CatalogConfig, CatalogMode, SuiteCatalog, TargetContext, TargetProfile};
 use guap_export::custody::{
     CustodyLeaf, CustodyManifest, hash_file_streaming, sha256_hex, sha512_hex, try_build_custody_manifest,
-    verify_custody_manifest, verify_custody_manifest_strict, write_custody_manifest_json,
+    verify_custody_manifest_strict, write_custody_manifest_json,
 };
 use guap_export::{ExportFormat, ExportOptions, export_table};
 use guap_llm::{DEFAULT_LLAMA_ENDPOINT, LlmClientConfig, LocalAdminAgent, probe_local_llama_server};
@@ -129,7 +129,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List or execute the 6 deterministic IT triage runbooks
+    /// List or execute the 7 deterministic IT triage runbooks (6 live-host + usb_offline_triage)
     Runbook {
         #[command(subcommand)]
         action: RunbookCommand,
@@ -238,7 +238,7 @@ pub enum BundleCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum RunbookCommand {
-    /// List all 6 deterministic v1 IT triage runbooks
+    /// List all 7 deterministic IT triage runbooks (6 live-host + usb_offline_triage)
     List {
         #[arg(long)]
         json: bool,
@@ -445,6 +445,11 @@ fn build_stack(cli: &Cli) -> anyhow::Result<Arc<RouterEngine>> {
 
     let mut router_cfg = RouterConfig::default();
     let profile: TargetProfile = cli.profile.into();
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        guap_router::enforce_portable_forensic_lock(exe_dir, profile)?;
+    }
     router_cfg.target_profile = profile;
     if let Some(ref ev) = cli.evidence_root {
         router_cfg.protected_roots = vec![ev.clone()];
@@ -773,7 +778,11 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                     validate_write_separation(ev, &target_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
                 let report = if runbook_id.eq_ignore_ascii_case(USB_OFFLINE_TRIAGE_RUNBOOK_ID) {
-                    let ev_root = cli.evidence_root.clone().unwrap_or_else(|| PathBuf::from("."));
+                    let ev_root = cli.evidence_root.clone().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "usb_offline_triage requires an explicit --evidence-root <PATH> pointing to a verified read-only mount"
+                        )
+                    })?;
                     let is_ro = probe_mount_is_readonly(&ev_root);
                     let ctx = TargetContext {
                         active_profile: cli.profile.into(),
@@ -1031,6 +1040,9 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                 include_cuda,
                 json: as_json,
             } => {
+                if let Some(ref ev) = cli.evidence_root {
+                    validate_write_separation(ev, out).map_err(|e| anyhow::anyhow!("{e}"))?;
+                }
                 router.verify_custody_chain()?;
                 let profile: TargetProfile = cli.profile.into();
                 let summary = if profile == TargetProfile::LiveHost {
@@ -1115,7 +1127,7 @@ fn parse_proc_mounts_readonly(evidence_root: &Path, raw: &str) -> bool {
 
 fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
     let Ok(raw) = fs::read_to_string("/proc/mounts") else {
-        return true;
+        return false;
     };
     parse_proc_mounts_readonly(evidence_root, &raw)
 }
@@ -1124,7 +1136,7 @@ fn read_manifest_json(path: &Path) -> anyhow::Result<CustodyManifest> {
     let raw = fs::read_to_string(path).map_err(|e| anyhow::anyhow!("failed reading {}: {e}", path.display()))?;
     let manifest: CustodyManifest = serde_json::from_str(&raw)
         .map_err(|e| anyhow::anyhow!("invalid CustodyManifest JSON in {}: {e}", path.display()))?;
-    verify_custody_manifest(&manifest)
+    verify_custody_manifest_strict(&manifest)
         .map_err(|e| anyhow::anyhow!("CustodyManifest integrity check failed for {}: {e}", path.display()))?;
     Ok(manifest)
 }
@@ -1912,5 +1924,66 @@ mod tests {
         let cli = Cli::try_parse_from(["guap", "--state-dir", state_dir.to_str().unwrap(), "mcp", "--tools"]).unwrap();
         run_cli(&cli).expect("`guap mcp --tools` must succeed without touching state_dir");
         assert!(!state_dir.exists());
+    }
+
+    #[test]
+    fn cli_requires_evidence_root_for_rb7_checks_bundle_out_and_enforces_strict_v2_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_root).unwrap();
+
+        // 1. usb_offline_triage without --evidence-root must fail
+        let rb7_missing_ev = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--profile",
+            "usb-forensics",
+            "--state-dir",
+            tmp.path().join("state1").to_str().unwrap(),
+            "runbook",
+            "run",
+            "usb_offline_triage",
+            "--json",
+        ])
+        .unwrap();
+        let err = run_cli(&rb7_missing_ev).expect_err("rb7 without --evidence-root must fail");
+        assert!(err.to_string().contains("--evidence-root"), "got: {err}");
+
+        // 2. bundle create rejects --out inside --evidence-root even without --custody-dir
+        let bundle_inside = evidence_root.join("bundle_out");
+        let bad_bundle_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--evidence-root",
+            evidence_root.to_str().unwrap(),
+            "--state-dir",
+            tmp.path().join("state2").to_str().unwrap(),
+            "bundle",
+            "create",
+            "--out",
+            bundle_inside.to_str().unwrap(),
+            "--json",
+        ])
+        .unwrap();
+        let err = run_cli(&bad_bundle_cli).expect_err("bundle --out inside evidence root must fail");
+        assert!(err.to_string().contains("Write separation violation"), "got: {err}");
+
+        // 3. probe_mount_is_readonly fails closed when /proc/mounts cannot be read (non-empty check)
+        assert!(!parse_proc_mounts_readonly(&evidence_root, ""));
+
+        // 4. read_manifest_json rejects downgraded v1 manifest under StrictV2
+        let manifest_path = tmp.path().join("v1.custody.json");
+        let leaf = CustodyLeaf {
+            index: 0,
+            path: "memory://test".to_string(),
+            size_bytes: 4,
+            sha256: sha256_hex(b"test"),
+            sha512: sha512_hex(b"test"),
+        };
+        let mut manifest = try_build_custody_manifest("test", "0.1.0", vec![leaf]).unwrap();
+        manifest.custody_version = None;
+        manifest.metadata_merkle_root_sha256 = None;
+        write_custody_manifest_json(&manifest, &manifest_path).unwrap();
+        assert!(read_manifest_json(&manifest_path).is_err());
     }
 }
