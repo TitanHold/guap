@@ -623,6 +623,22 @@ enum HostMount {
     Native(Result<MountVerification, String>),
 }
 
+/// Probes whether `evidence_root` currently resides on a strictly verified read-only mount
+/// using `/proc/mounts` on Linux or `guap_volume::probe_volume` on Windows/macOS.
+/// Always fails closed (`false`) if probing fails or any strict platform flag is missing.
+pub fn probe_evidence_root_readonly(evidence_root: &Path) -> bool {
+    is_observed_mount_strict(read_host_mount(evidence_root), evidence_root, HostPlatform::current())
+}
+
+fn is_observed_mount_strict(observed: HostMount, evidence_root: &Path, platform: HostPlatform) -> bool {
+    match observed {
+        HostMount::LinuxTable(Some(table)) => probe_linux_mount_info_from_table(evidence_root, &table)
+            .is_some_and(|mv| guap_volume::is_strict_for(HostPlatform::Linux, &mv)),
+        HostMount::LinuxTable(None) | HostMount::Native(Err(_)) => false,
+        HostMount::Native(Ok(mv)) => guap_volume::is_strict_for(platform, &mv),
+    }
+}
+
 fn read_host_mount(evidence_root: &Path) -> HostMount {
     if cfg!(target_os = "linux") {
         HostMount::LinuxTable(fs::read_to_string("/proc/mounts").ok())
@@ -987,5 +1003,51 @@ mod tests {
         let escaped = probe_linux_mount_info_from_table(&ro_root, &raw).expect("matched octal-escaped mount");
         assert_eq!(escaped.block_device, "/dev/sdd1");
         assert!(escaped.is_read_only_verified);
+    }
+
+    #[test]
+    fn probe_evidence_root_readonly_helper_enforces_strict_platform_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_root).unwrap();
+
+        // Live temp dir on any OS is writable -> fails closed.
+        assert!(!probe_evidence_root_readonly(&evidence_root));
+
+        // Linux mount table: requires all 5 strict flags.
+        let strict_linux = mount_table_for(&evidence_root, "ro,noatime,nodev,noexec,nosuid");
+        let loose_linux = mount_table_for(&evidence_root, "ro,noatime");
+        assert!(is_observed_mount_strict(
+            HostMount::LinuxTable(Some(strict_linux)),
+            &evidence_root,
+            HostPlatform::Linux,
+        ));
+        assert!(!is_observed_mount_strict(
+            HostMount::LinuxTable(Some(loose_linux)),
+            &evidence_root,
+            HostPlatform::Linux,
+        ));
+        assert!(!is_observed_mount_strict(
+            HostMount::LinuxTable(None),
+            &evidence_root,
+            HostPlatform::Linux,
+        ));
+
+        // Windows native probe: accepts ro + disk-write-protected, refuses ro alone or error.
+        assert!(is_observed_mount_strict(
+            native_mount(&["ro", "disk-write-protected"], true),
+            &evidence_root,
+            HostPlatform::Windows,
+        ));
+        assert!(!is_observed_mount_strict(
+            native_mount(&["ro"], true),
+            &evidence_root,
+            HostPlatform::Windows,
+        ));
+        assert!(!is_observed_mount_strict(
+            HostMount::Native(Err("probe failed".to_string())),
+            &evidence_root,
+            HostPlatform::Windows,
+        ));
     }
 }

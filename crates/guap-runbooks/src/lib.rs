@@ -13,7 +13,9 @@ use std::time::Instant;
 
 pub mod usb_offline_triage;
 
-pub use usb_offline_triage::{StepResult, USB_OFFLINE_TRIAGE_RUNBOOK_ID, UsbOfflineTriageRunbook};
+pub use usb_offline_triage::{
+    StepResult, USB_OFFLINE_TRIAGE_RUNBOOK_ID, UsbOfflineTriageRunbook, probe_evidence_root_readonly,
+};
 
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
 

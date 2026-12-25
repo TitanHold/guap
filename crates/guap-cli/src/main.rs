@@ -19,7 +19,7 @@ use guap_export::custody::{
 use guap_export::{ExportFormat, ExportOptions, export_table};
 use guap_llm::{DEFAULT_LLAMA_ENDPOINT, LlmClientConfig, LocalAdminAgent, probe_local_llama_server};
 use guap_router::{JobProfileStep, RouterConfig, RouterEngine};
-use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, USB_OFFLINE_TRIAGE_RUNBOOK_ID};
+use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, USB_OFFLINE_TRIAGE_RUNBOOK_ID, probe_evidence_root_readonly};
 use guap_table::{CellValue, Row, TableData, TableQuery};
 use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
@@ -746,7 +746,7 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
         Commands::Runbook { action } => match action {
             RunbookCommand::List { json: as_json } => {
                 if *as_json {
-                    let list: Vec<Value> = CORE_RUNBOOKS
+                    let mut list: Vec<Value> = CORE_RUNBOOKS
                         .iter()
                         .map(|r| {
                             json!({
@@ -758,11 +758,21 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
                             })
                         })
                         .collect();
+                    list.push(json!({
+                        "id": USB_OFFLINE_TRIAGE_RUNBOOK_ID,
+                        "title": "USB Offline Forensic Triage",
+                        "domain": "forensics",
+                        "summary": "Non-destructive Live-Boot-USB offline DFIR triage with mount guards and chained CustodyManifest.",
+                        "steps": 5,
+                    }));
                     println!("{}", serde_json::to_string_pretty(&list)?);
                 } else {
                     for r in CORE_RUNBOOKS {
                         println!("{:<30} [{}] — {}", r.id, r.domain, r.summary);
                     }
+                    println!(
+                        "{USB_OFFLINE_TRIAGE_RUNBOOK_ID:<30} [forensics] — Non-destructive Live-Boot-USB offline DFIR triage with mount guards and chained CustodyManifest."
+                    );
                 }
             }
             RunbookCommand::Run {
@@ -1087,55 +1097,8 @@ pub fn run_cli(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn unescape_proc_mount_field(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && (b'0'..=b'3').contains(&bytes[i + 1])
-            && (b'0'..=b'7').contains(&bytes[i + 2])
-            && (b'0'..=b'7').contains(&bytes[i + 3])
-        {
-            let val = ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn parse_proc_mounts_readonly(evidence_root: &Path, raw: &str) -> bool {
-    let canon = resolve_path_for_separation(evidence_root);
-    let canon_str = canon.to_string_lossy();
-    let mut best: Option<(usize, Vec<String>)> = None;
-    for line in raw.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(_dev), Some(mnt_raw), Some(_fs), Some(opts)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        let mnt = unescape_proc_mount_field(mnt_raw);
-        if canon_str == mnt || (mnt != "/" && canon_str.starts_with(&format!("{mnt}/"))) || mnt == "/" {
-            let score = mnt.len();
-            if best.as_ref().is_none_or(|(b, _)| score >= *b) {
-                best = Some((score, opts.split(',').map(str::to_string).collect()));
-            }
-        }
-    }
-    best.is_some_and(|(_, flags)| flags.iter().any(|f| f == "ro"))
-}
-
 fn probe_mount_is_readonly(evidence_root: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string("/proc/mounts") else {
-        return false;
-    };
-    parse_proc_mounts_readonly(evidence_root, &raw)
+    probe_evidence_root_readonly(evidence_root)
 }
 
 fn ensure_not_symlink_if_present(path: &Path, label: &str) -> anyhow::Result<()> {
@@ -2094,8 +2057,38 @@ mod tests {
         let err = run_cli(&bad_bundle_cli).expect_err("bundle --out inside evidence root must fail");
         assert!(err.to_string().contains("Write separation violation"));
 
-        // 3. probe_mount_is_readonly fails closed when /proc/mounts cannot be read (non-empty check)
-        assert!(!parse_proc_mounts_readonly(&evidence_root, ""));
+        // 3. probe_mount_is_readonly fails closed on writable temp dir across Linux and Windows
+        assert!(!probe_mount_is_readonly(&evidence_root));
+
+        // 3b. Live-host runbook is refused via CLI under --profile usb-forensics
+        let usb_live_rb = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--profile",
+            "usb-forensics",
+            "--state-dir",
+            tmp.path().join("state3").to_str().unwrap(),
+            "runbook",
+            "run",
+            "health_and_security_posture",
+            "--json",
+        ])
+        .unwrap();
+        let usb_rb_err = run_cli(&usb_live_rb).expect_err("live runbook must be refused in usb-forensics mode");
+        assert!(usb_rb_err.to_string().contains("UsbForensics"));
+
+        // 3c. `guap runbook list --json` succeeds cleanly
+        let list_cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--state-dir",
+            tmp.path().join("state3").to_str().unwrap(),
+            "runbook",
+            "list",
+            "--json",
+        ])
+        .unwrap();
+        run_cli(&list_cli).unwrap();
 
         // 4. read_manifest_json rejects downgraded v1 manifest under StrictV2
         let manifest_path = tmp.path().join("v1.custody.json");

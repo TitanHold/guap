@@ -270,6 +270,11 @@ impl RouterEngine {
         format: ExportFormat,
         actor: &str,
     ) -> Result<RunbookReport, RouterError> {
+        if self.config.target_profile == TargetProfile::UsbForensics {
+            return Err(RouterError::PolicyDenied(format!(
+                "runbook '{runbook_id}' targets live host state and is disabled in UsbForensics mode (only 'usb_offline_triage' is permitted)"
+            )));
+        }
         self.validate_export_dir(export_dir)?;
         let report = self.runbooks.execute(runbook_id, export_dir, format)?;
         let manifest_path = report
