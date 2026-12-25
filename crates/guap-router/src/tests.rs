@@ -932,6 +932,65 @@ fn usb_forensics_profile_labels_find_tools_and_enforces_32003_refusals() {
         }))
         .unwrap();
     assert_eq!(usb_rb_dry["result"]["isError"], json!(false));
+
+    // Direct execute_runbook_with_custody (CLI path) and cockpit live runbooks must also refuse under UsbForensics.
+    assert!(matches!(
+        router.execute_runbook_with_custody("health_and_security_posture", None, ExportFormat::Markdown, "cli"),
+        Err(RouterError::PolicyDenied(_))
+    ));
+    let host = crate::cockpit::GuapFlagshipHost::new(
+        Arc::clone(router.catalog()),
+        Arc::clone(router.runbooks()),
+        Arc::clone(&router),
+    );
+    let cockpit_rb_err = guap_table::SuiteWorkbenchHost::execute_readonly_table(
+        &host,
+        "runbook:health_and_security_posture",
+        &guap_table::GuapQuery::new(),
+        &guap_table::TargetEnvironment::LiveHost,
+    )
+    .expect_err("cockpit live runbook must be refused under UsbForensics");
+    assert!(cockpit_rb_err.contains("-32003"));
+
+    // usb_offline_triage via MCP routes to execute_usb_offline_triage (not "unknown runbook"):
+    // with a writable evidence_root it fails closed with -32003, and without protected_roots it returns -32602.
+    let usb_rb_live = mcp
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 209,
+            "method": "tools/call",
+            "params": {
+                "name": "guap_run_runbook",
+                "arguments": { "runbook_id": "usb_offline_triage", "persist_report": false }
+            }
+        }))
+        .unwrap();
+    assert_eq!(usb_rb_live["error"]["code"], json!(-32003));
+    assert!(
+        !usb_rb_live["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown runbook"),
+        "unexpected error: {usb_rb_live}"
+    );
+
+    let mut no_ev_cfg = RouterConfig::ephemeral(tmp.path().join("no_ev_state"));
+    no_ev_cfg.target_profile = TargetProfile::UsbForensics;
+    let no_ev_router =
+        Arc::new(RouterEngine::new(no_ev_cfg, Arc::clone(router.catalog()), Arc::clone(router.runbooks())).unwrap());
+    let no_ev_mcp = RouterEngine::build_mcp_registry(no_ev_router);
+    let missing_ev_resp = no_ev_mcp
+        .handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 210,
+            "method": "tools/call",
+            "params": {
+                "name": "guap_run_runbook",
+                "arguments": { "runbook_id": "usb_offline_triage", "persist_report": false }
+            }
+        }))
+        .unwrap();
+    assert_eq!(missing_ev_resp["error"]["code"], json!(-32602));
 }
 
 #[test]

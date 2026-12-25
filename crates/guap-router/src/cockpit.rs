@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use guap_catalog::{
-    CatalogError, CatalogMode, KNOWN_SUITES, Mail2MailRuntimeStatus, SuiteCatalog, probe_mail2mail_runtime,
+    CatalogError, CatalogMode, KNOWN_SUITES, Mail2MailRuntimeStatus, SuiteCatalog, TargetProfile,
+    probe_mail2mail_runtime,
 };
 use guap_export::ExportFormat;
 use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine};
@@ -225,6 +226,11 @@ impl SuiteWorkbenchHost for GuapFlagshipHost {
         target: &TargetEnvironment,
     ) -> Result<TableSnapshot, String> {
         if let Some(rb_id) = tool_id.strip_prefix("runbook:") {
+            if self.router.target_profile() == TargetProfile::UsbForensics {
+                return Err(format!(
+                    "-32003 SAFETY REFUSAL: runbook '{rb_id}' targets live host state and is disabled in UsbForensics mode."
+                ));
+            }
             let report = self
                 .runbooks
                 .execute(rb_id, None, ExportFormat::Markdown)

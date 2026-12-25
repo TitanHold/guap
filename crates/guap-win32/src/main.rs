@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use guap_catalog::{CatalogConfig, SuiteCatalog};
+use guap_catalog::{CatalogConfig, SuiteCatalog, TargetProfile};
 use guap_gui_win32::{Win32CockpitWindow, Win32TableHostConfig, run_win32_cockpit, run_win32_suite};
 use guap_mcp::ActionCommand;
 use guap_router::{GuapFlagshipHost, RouterConfig, RouterEngine};
@@ -18,6 +18,7 @@ pub struct LaunchArgs {
     pub offline: bool,
     pub light: bool,
     pub cockpit: bool,
+    pub profile: TargetProfile,
     pub tool: Option<String>,
     pub workspace_root: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
@@ -43,6 +44,20 @@ where
             "--offline" => parsed.offline = true,
             "--light" => parsed.light = true,
             "--cockpit" => parsed.cockpit = true,
+            "--profile" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value after --profile <live-host|usb-forensics>".to_string())?;
+                parsed.profile = match value.trim().to_ascii_lowercase().as_str() {
+                    "live-host" => TargetProfile::LiveHost,
+                    "usb-forensics" => TargetProfile::UsbForensics,
+                    other => {
+                        return Err(format!(
+                            "invalid --profile '{other}': expected 'live-host' or 'usb-forensics'"
+                        ));
+                    }
+                };
+            }
             "--tool" => {
                 let value = iter
                     .next()
@@ -79,6 +94,7 @@ fn help_text() -> &'static str {
      --state-dir <PATH>       Override SQLite state & custody directory\n    \
      --light                  Start with light theme instead of dark mode\n    \
      --cockpit                Launch unified 5-zone Flagship Cockpit UI\n    \
+     --profile <PROFILE>      Operational profile (live-host or usb-forensics)\n    \
      --tool <TOOL_ID>         Select initial tab (e.g. catalog.suites, router.approvals)\n    \
      -h, --help               Print help and exit\n    \
      -V, --version            Print version and exit"
@@ -104,7 +120,15 @@ fn default_host_config(dark_mode: bool) -> Win32TableHostConfig {
 type ProvidersAndActions = (Vec<Arc<dyn TableProvider>>, Vec<Arc<dyn ActionCommand>>);
 
 pub fn build_flagship_host(args: &LaunchArgs) -> anyhow::Result<GuapFlagshipHost> {
-    let mut router_cfg = RouterConfig::default();
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        guap_router::enforce_portable_forensic_lock(exe_dir, args.profile)?;
+    }
+    let mut router_cfg = RouterConfig {
+        target_profile: args.profile,
+        ..RouterConfig::default()
+    };
     if let Some(ref sd) = args.state_dir {
         router_cfg.state_dir = sd.clone();
     }
@@ -116,7 +140,7 @@ pub fn build_flagship_host(args: &LaunchArgs) -> anyhow::Result<GuapFlagshipHost
     if let Some(ref root) = args.workspace_root {
         cat_cfg.workspace_root = Some(root.clone());
     }
-    if router_cfg.target_profile != guap_catalog::TargetProfile::UsbForensics {
+    if router_cfg.target_profile != TargetProfile::UsbForensics {
         cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
     }
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
@@ -136,7 +160,15 @@ pub fn build_win32_cockpit(args: &LaunchArgs) -> anyhow::Result<Win32CockpitWind
 }
 
 pub fn collect_providers_and_actions(args: &LaunchArgs) -> anyhow::Result<ProvidersAndActions> {
-    let mut router_cfg = RouterConfig::default();
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        guap_router::enforce_portable_forensic_lock(exe_dir, args.profile)?;
+    }
+    let mut router_cfg = RouterConfig {
+        target_profile: args.profile,
+        ..RouterConfig::default()
+    };
     if let Some(ref sd) = args.state_dir {
         router_cfg.state_dir = sd.clone();
     }
@@ -148,7 +180,7 @@ pub fn collect_providers_and_actions(args: &LaunchArgs) -> anyhow::Result<Provid
     if let Some(ref root) = args.workspace_root {
         cat_cfg.workspace_root = Some(root.clone());
     }
-    if router_cfg.target_profile != guap_catalog::TargetProfile::UsbForensics {
+    if router_cfg.target_profile != TargetProfile::UsbForensics {
         cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
     }
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
@@ -226,6 +258,7 @@ mod tests {
             offline: true,
             light: false,
             cockpit: false,
+            profile: TargetProfile::LiveHost,
             tool: Some("runbooks.catalog".to_string()),
             workspace_root: None,
             state_dir: Some(tmp.path().to_path_buf()),
@@ -274,6 +307,7 @@ mod tests {
             offline: true,
             light: false,
             cockpit: true,
+            profile: TargetProfile::LiveHost,
             tool: None,
             workspace_root: None,
             state_dir: Some(tmp.path().to_path_buf()),
@@ -285,5 +319,31 @@ mod tests {
 
         type RunCockpitFn = fn(GuapFlagshipHost, GuapShellMode, &'static str) -> anyhow::Result<()>;
         let _fn_ptr: RunCockpitFn = run_win32_cockpit;
+    }
+
+    #[test]
+    fn win32_parses_usb_forensics_profile_and_propagates_lockout() {
+        let parsed = parse_launch_args_from(
+            ["--offline", "--profile", "usb-forensics"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
+        let LaunchAction::Run(parsed_args) = parsed else {
+            panic!("expected LaunchAction::Run");
+        };
+        assert_eq!(parsed_args.profile, TargetProfile::UsbForensics);
+        assert!(parse_launch_args_from(["--profile", "unknown"].into_iter().map(str::to_string)).is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let host = build_flagship_host(&LaunchArgs {
+            offline: true,
+            profile: TargetProfile::UsbForensics,
+            state_dir: Some(tmp.path().to_path_buf()),
+            ..LaunchArgs::default()
+        })
+        .unwrap();
+        assert_eq!(host.router().target_profile(), TargetProfile::UsbForensics);
+        assert!(host.catalog().config().rollback_dir.is_none());
     }
 }

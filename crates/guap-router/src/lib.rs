@@ -19,7 +19,10 @@ use guap_export::{
     sha256_hex, sha512_hex, verify_custody_manifest_strict,
 };
 use guap_mcp::{ActionCommand, ActionRiskLevel, McpServerRegistry, McpToolError, PolicyMode, RollbackSnapshot};
-use guap_runbooks::{CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, collect_host_summary, find_runbook};
+use guap_runbooks::{
+    CORE_RUNBOOKS, RunbookEngine, RunbookError, RunbookReport, USB_OFFLINE_TRIAGE_RUNBOOK_ID, collect_host_summary,
+    find_runbook, probe_evidence_root_readonly,
+};
 use guap_table::{
     CellValue, ColumnDef, ColumnType, Row, SortDirection, TableData, TableError, TableProvider, TableQuery,
     TableSchema, apply_query,
@@ -809,7 +812,8 @@ impl ActionCommand for RunRunbookMetaTool {
             .get("runbook_id")
             .and_then(Value::as_str)
             .ok_or_else(|| McpToolError::InvalidParams("missing string 'runbook_id'".to_string()))?;
-        if router.target_profile() == TargetProfile::UsbForensics && rb_id != "usb_offline_triage" {
+        let is_usb_triage = rb_id.eq_ignore_ascii_case(USB_OFFLINE_TRIAGE_RUNBOOK_ID);
+        if router.target_profile() == TargetProfile::UsbForensics && !is_usb_triage {
             return Err(McpToolError::PolicyDenied(format!(
                 "SAFETY REFUSAL: runbook '{rb_id}' targets live host state and is disabled in UsbForensics mode (only 'usb_offline_triage' is permitted)."
             )));
@@ -818,9 +822,44 @@ impl ActionCommand for RunRunbookMetaTool {
             return Ok(json!({ "dry_run": true, "would_run_runbook": rb_id }));
         }
         let persist = args.get("persist_report").and_then(Value::as_bool).unwrap_or(true);
-        router
-            .run_runbook(rb_id, persist)
-            .map_err(|e| McpToolError::ExecutionFailed(e.to_string()))
+        if is_usb_triage {
+            let Some(ev_root) = router.config().protected_roots.first().cloned() else {
+                return Err(McpToolError::InvalidParams(
+                    "usb_offline_triage requires --evidence-root <PATH> pointing to a verified read-only mount"
+                        .to_string(),
+                ));
+            };
+            let export_dir = if persist { Some(router.reports_dir()) } else { None };
+            let custody_dir = export_dir.clone().unwrap_or_default();
+            let ctx = TargetContext {
+                active_profile: router.target_profile(),
+                is_read_only_mount: probe_evidence_root_readonly(&ev_root),
+                evidence_root: ev_root,
+                custody_dir,
+                elevated_privileges: false,
+            };
+            let report = router
+                .execute_usb_offline_triage(ctx, export_dir.as_deref(), ExportFormat::Markdown, "guap-router")
+                .map_err(|e| match e {
+                    RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
+                    RouterError::Runbook(RunbookError::Refused(msg)) => McpToolError::PolicyDenied(msg),
+                    other => McpToolError::ExecutionFailed(other.to_string()),
+                })?;
+            return Ok(json!({
+                "runbook_id": report.runbook_id,
+                "title": report.title,
+                "executed_at": report.executed_at,
+                "total_duration_ms": report.total_duration_ms,
+                "findings": report.findings,
+                "merkle_root_sha256": report.custody.merkle_root_sha256,
+                "exported_report_path": report.exported_report_path,
+            }));
+        }
+        router.run_runbook(rb_id, persist).map_err(|e| match e {
+            RouterError::PolicyDenied(msg) => McpToolError::PolicyDenied(msg),
+            RouterError::Runbook(RunbookError::UnknownRunbook(msg)) => McpToolError::InvalidParams(msg),
+            other => McpToolError::ExecutionFailed(other.to_string()),
+        })
     }
 }
 

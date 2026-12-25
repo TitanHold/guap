@@ -16,7 +16,7 @@ Part of the **GUAP** Ecosystem (`guap.ca`) • [**Project Hub & Web Documentatio
 <!-- GUAP-ALPHA-START -->
 ## v1 Alpha Pre-Release & Screenshots
 
-- **Initial v1 Alpha Release (`2026.12.15-5897`)**: [GUAP v1 Alpha (2026.12.15-5897)](https://github.com/TitanHold/guap/releases/tag/2026.12.15-5897) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
+- **Initial v1 Alpha Release (`2026.12.20-3921`)**: [GUAP v1 Alpha (2026.12.20-3921)](https://github.com/TitanHold/guap/releases/tag/2026.12.20-3921) *(Windows `x86_64` static CRT + Linux `x86_64`; clean-OS Windows Sandbox verified in `gate-20261215092540`)*.
 
 | Native Win32 (`guap-win32.exe`) | Cross-Platform Iced 0.14 (`guap-iced`) |
 | :---: | :---: |
