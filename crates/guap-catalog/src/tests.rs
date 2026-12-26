@@ -235,6 +235,7 @@ fn dry_run_preview_never_injects_confirm_destructive() {
         prefer_suite_offline_flag: false,
         prefer_release_binaries: false,
         rollback_dir: None,
+        protected_roots: Vec::new(),
     });
     let synth = live_cat
         .call_tool(
@@ -424,6 +425,7 @@ fn parses_target_metadata_from_metadata_json_and_filters_by_profile() {
         prefer_suite_offline_flag: false,
         prefer_release_binaries: false,
         rollback_dir: None,
+        protected_roots: Vec::new(),
     });
 
     let battery = cat.resolve_tool("sys2rust/hw_battery").unwrap();
@@ -1193,12 +1195,12 @@ fn rollback_dir_forwarded_only_on_approved_mutating_call_and_rollback() {
 
     // Never passed on ReadOnly or DryRunPreview, nor for suites without supports_rollback_dir.
     assert!(
-        !build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::ReadOnly, Some(&rb_root))
+        !build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::ReadOnly, Some(&rb_root), &[])
             .iter()
             .any(|f| f == "--rollback-dir")
     );
     assert!(
-        !build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::DryRunPreview, Some(&rb_root))
+        !build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::DryRunPreview, Some(&rb_root), &[])
             .iter()
             .any(|f| f == "--rollback-dir")
     );
@@ -1207,14 +1209,20 @@ fn rollback_dir_forwarded_only_on_approved_mutating_call_and_rollback() {
             forensics_suite,
             false,
             ToolExecMode::ApprovedMutating,
-            Some(&rb_root)
+            Some(&rb_root),
+            &[]
         )
         .iter()
         .any(|f| f == "--rollback-dir")
     );
     let expected_suite_dir = rb_root.join("sys2rust").to_string_lossy().into_owned();
-    let mut_flags =
-        build_downstream_extra_flags_with_rollback(sys_suite, false, ToolExecMode::ApprovedMutating, Some(&rb_root));
+    let mut_flags = build_downstream_extra_flags_with_rollback(
+        sys_suite,
+        false,
+        ToolExecMode::ApprovedMutating,
+        Some(&rb_root),
+        &[],
+    );
     assert_eq!(
         mut_flags,
         vec!["--allow-mutating", "--rollback-dir", expected_suite_dir.as_str()]
@@ -1375,4 +1383,46 @@ fn probe_command_succeeds_with_timeout_kills_hanging_child() {
         Duration::from_millis(250),
     ));
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn find_in_path_os_skips_empty_and_relative_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let abs_dir = tmp.path().join("bin");
+    fs::create_dir_all(&abs_dir).unwrap();
+    let exe_name = "guap-path-test-tool";
+    let expected = abs_dir.join(exe_name);
+    fs::write(&expected, b"stub").unwrap();
+
+    let joined_empty_and_rel = env::join_paths([PathBuf::from(""), PathBuf::from("."), abs_dir.clone()]).unwrap();
+    assert_eq!(find_in_path_os(&joined_empty_and_rel, exe_name), Some(expected));
+
+    let only_empty_and_rel = env::join_paths([PathBuf::from(""), PathBuf::from(".")]).unwrap();
+    assert_eq!(find_in_path_os(&only_empty_and_rel, exe_name), None);
+}
+
+#[test]
+fn build_downstream_extra_flags_propagates_protected_roots() {
+    let cat = SuiteCatalog::discover(CatalogConfig::offline());
+    let sys_suite = cat.get_suite("sys2rust").unwrap();
+    let forensics_suite = cat.get_suite("forensics2rust").unwrap();
+    let ev = PathBuf::from(if cfg!(windows) { r"D:\Evidence" } else { "/mnt/evidence" });
+    let flags = build_downstream_extra_flags_with_rollback(
+        sys_suite,
+        false,
+        ToolExecMode::ApprovedMutating,
+        None,
+        std::slice::from_ref(&ev),
+    );
+    assert!(flags.contains(&"--protected-root".to_string()));
+    assert!(flags.contains(&ev.to_string_lossy().into_owned()));
+
+    let ro_suite_flags = build_downstream_extra_flags_with_rollback(
+        forensics_suite,
+        false,
+        ToolExecMode::ReadOnly,
+        None,
+        std::slice::from_ref(&ev),
+    );
+    assert!(!ro_suite_flags.contains(&"--protected-root".to_string()));
 }

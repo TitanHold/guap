@@ -108,6 +108,7 @@ fn run_guap_mcp(args: Args) -> anyhow::Result<()> {
     if router_cfg.target_profile != TargetProfile::UsbForensics {
         cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
     }
+    cat_cfg.protected_roots = router_cfg.protected_roots.clone();
 
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));

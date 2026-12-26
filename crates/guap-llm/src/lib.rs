@@ -244,12 +244,28 @@ fn write_all_with_deadline(
     Ok(())
 }
 
+#[cfg(test)]
 fn http_request(
     method: &str,
     url: &ParsedLoopbackUrl,
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), LlmError> {
+    http_request_with_auth(method, url, body, None, timeout)
+}
+
+fn http_request_with_auth(
+    method: &str,
+    url: &ParsedLoopbackUrl,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), LlmError> {
+    if let Some(tok) = bearer_token
+        && (tok.is_empty() || tok.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+    {
+        return Err(LlmError::InvalidEndpoint("invalid bearer token header".to_string()));
+    }
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(LlmError::InvalidEndpoint(format!("invalid HTTP method '{method}'")));
     }
@@ -311,15 +327,19 @@ fn http_request(
 
     let payload = body.unwrap_or(&[]);
     let host_header = format_host_header(url);
+    let auth_header = match bearer_token {
+        Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+        None => String::new(),
+    };
     let req_head = if body.is_some() {
         format!(
-            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             url.path,
             payload.len()
         )
     } else {
         format!(
-            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            "{method} {} HTTP/1.1\r\nHost: {host_header}\r\n{auth_header}Accept: application/json\r\nConnection: close\r\n\r\n",
             url.path
         )
     };
@@ -553,6 +573,14 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, LlmError> {
 
 /// Probe whether local `llama-server` is online and list loaded model IDs.
 pub fn probe_local_llama_server(chat_endpoint: &str, timeout: Duration) -> LlmServerProbe {
+    probe_local_llama_server_with_auth(chat_endpoint, None, timeout)
+}
+
+fn probe_local_llama_server_with_auth(
+    chat_endpoint: &str,
+    bearer_token: Option<&str>,
+    timeout: Duration,
+) -> LlmServerProbe {
     if let Err(e) = parse_loopback_http_url(chat_endpoint) {
         return LlmServerProbe {
             reachable: false,
@@ -574,7 +602,7 @@ pub fn probe_local_llama_server(chat_endpoint: &str, timeout: Duration) -> LlmSe
         }
     };
 
-    match http_request("GET", &parsed, None, timeout) {
+    match http_request_with_auth("GET", &parsed, None, bearer_token, timeout) {
         Ok((code, body)) if (200..300).contains(&code) => {
             let mut models = Vec::new();
             if let Ok(val) = serde_json::from_slice::<Value>(&body)
@@ -673,6 +701,7 @@ pub fn discover_bundled_llama_in_dir(portable_root: &Path) -> Option<BundledLlam
 struct BundledLlamaGuard {
     child: Child,
     endpoint: String,
+    api_key: String,
 }
 
 impl Drop for BundledLlamaGuard {
@@ -682,6 +711,22 @@ impl Drop for BundledLlamaGuard {
     }
 }
 
+fn generate_ephemeral_api_key() -> Result<String, LlmError> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| {
+        LlmError::Unreachable(
+            "127.0.0.1".to_string(),
+            format!("OS CSPRNG unavailable for ephemeral llama-server API key: {e}"),
+        )
+    })?;
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 fn start_ephemeral_bundled_llama(
     spec: &BundledLlamaSpec,
     ready_timeout: Duration,
@@ -689,7 +734,13 @@ fn start_ephemeral_bundled_llama(
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
-        .unwrap_or(19931);
+        .map_err(|e| {
+            LlmError::Unreachable(
+                "127.0.0.1:0".to_string(),
+                format!("failed allocating ephemeral loopback port for bundled llama-server: {e}"),
+            )
+        })?;
+    let api_key = generate_ephemeral_api_key()?;
     let endpoint = format!("http://127.0.0.1:{port}/v1/chat/completions");
 
     let mut child = Command::new(&spec.server_bin)
@@ -704,6 +755,7 @@ fn start_ephemeral_bundled_llama(
             "16384",
             "--jinja",
         ])
+        .env("LLAMA_API_KEY", &api_key)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -735,6 +787,7 @@ fn start_ephemeral_bundled_llama(
     let mut guard = BundledLlamaGuard {
         child,
         endpoint: endpoint.clone(),
+        api_key: api_key.clone(),
     };
     let deadline = Instant::now() + ready_timeout;
     while Instant::now() < deadline {
@@ -754,7 +807,8 @@ fn start_ephemeral_bundled_llama(
             };
             return Err(LlmError::Unreachable(endpoint, detail));
         }
-        let probe = probe_local_llama_server(&guard.endpoint, Duration::from_millis(800));
+        let probe =
+            probe_local_llama_server_with_auth(&guard.endpoint, Some(&guard.api_key), Duration::from_millis(800));
         if probe.reachable {
             return Ok(guard);
         }
@@ -875,14 +929,15 @@ impl LocalAdminAgent {
 
         let mut active_endpoint = self.config.chat_endpoint.clone();
         let mut initial_probe = probe_local_llama_server(&active_endpoint, Duration::from_secs(2));
-        let _bundled_guard = if !initial_probe.reachable {
+        let bundled_guard = if !initial_probe.reachable {
             if let Ok(exe) = env::current_exe()
                 && let Some(exe_dir) = exe.parent()
                 && let Some(spec) = discover_bundled_llama_in_dir(exe_dir)
             {
                 let guard = start_ephemeral_bundled_llama(&spec, Duration::from_secs(60))?;
                 active_endpoint = guard.endpoint.clone();
-                initial_probe = probe_local_llama_server(&active_endpoint, Duration::from_secs(2));
+                initial_probe =
+                    probe_local_llama_server_with_auth(&active_endpoint, Some(&guard.api_key), Duration::from_secs(2));
                 Some(guard)
             } else {
                 None
@@ -890,6 +945,7 @@ impl LocalAdminAgent {
         } else {
             None
         };
+        let active_bearer = bundled_guard.as_ref().map(|g| g.api_key.as_str());
 
         let parsed_url = parse_loopback_http_url(&active_endpoint)?;
         let resolved_model = self.select_model_id(&initial_probe);
@@ -928,7 +984,13 @@ impl LocalAdminAgent {
             }
 
             let body_bytes = serde_json::to_vec(&req_body).map_err(|e| LlmError::MalformedResponse(e.to_string()))?;
-            let (status, resp_bytes) = http_request("POST", &parsed_url, Some(&body_bytes), self.config.timeout)?;
+            let (status, resp_bytes) = http_request_with_auth(
+                "POST",
+                &parsed_url,
+                Some(&body_bytes),
+                active_bearer,
+                self.config.timeout,
+            )?;
             if !(200..300).contains(&status) {
                 return Err(LlmError::HttpStatus(
                     status,
@@ -1465,6 +1527,44 @@ mod tests {
         }
         let parsed_esc: Value = serde_json::from_str(&bound_tool_output_json(&escaped, 512)).unwrap();
         assert_eq!(parsed_esc["truncated"], json!(true));
+    }
+
+    #[test]
+    fn ephemeral_api_key_is_256_bit_hex_and_sent_as_bearer() {
+        let k1 = generate_ephemeral_api_key().unwrap();
+        let k2 = generate_ephemeral_api_key().unwrap();
+        assert_eq!(k1.len(), 64);
+        assert!(k1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(k1, k2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_hdr = format!("authorization: bearer {k1}");
+        let h = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let body = br#"{"data":[{"id":"auth-model"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            req
+        });
+        let probe = probe_local_llama_server_with_auth(
+            &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            Some(&k1),
+            Duration::from_secs(2),
+        );
+        assert!(probe.reachable);
+        let req_text = h.join().unwrap();
+        assert!(
+            req_text.contains(&expected_hdr),
+            "expected bearer auth header in request: {req_text}"
+        );
     }
 
     #[test]

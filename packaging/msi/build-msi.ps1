@@ -13,8 +13,8 @@ if ($OutMsi -eq "") {
 if (-not $SkipBuild) {
     Push-Location $RepoRoot
     try {
-        cargo build --workspace --release --offline
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release --offline failed" }
+        cargo build --workspace --release --offline --locked
+        if ($LASTEXITCODE -ne 0) { throw "cargo build --release --offline --locked failed" }
     } finally {
         Pop-Location
     }

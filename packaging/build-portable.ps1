@@ -33,9 +33,9 @@ if ($BuildSuites) {
             Push-Location $SuitePath
             try {
                 if ($Release) {
-                    cargo build --offline --release --bin $s.bin
+                    cargo build --offline --locked --release --bin $s.bin
                 } else {
-                    cargo build --offline --bin $s.bin
+                    cargo build --offline --locked --bin $s.bin
                 }
                 if ($LASTEXITCODE -ne 0) { throw "cargo build failed in $($s.dir)" }
             } finally {
@@ -49,9 +49,9 @@ Set-Location $RepoRoot
 $BinSubdir = if ($Release) { "release" } else { "debug" }
 
 if ($Release) {
-    cargo build --workspace --release --offline
+    cargo build --workspace --release --offline --locked
 } else {
-    cargo build --workspace --offline
+    cargo build --workspace --offline --locked
 }
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed in guap" }
 
