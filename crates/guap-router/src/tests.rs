@@ -2278,10 +2278,7 @@ fn live_host_mcp_registry_enforces_protected_roots_and_stage_fix_denies() {
     let router = Arc::new(RouterEngine::new(cfg, cat, rb).unwrap());
     let reg = RouterEngine::build_mcp_registry(Arc::clone(&router));
     let canon_ev = std::fs::canonicalize(&evidence_root).unwrap();
-    assert_eq!(
-        reg.policy_gate().protected_roots(),
-        std::slice::from_ref(&canon_ev)
-    );
+    assert_eq!(reg.policy_gate().protected_roots(), std::slice::from_ref(&canon_ev));
 
     let err = router
         .stage_fix(

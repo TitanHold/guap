@@ -1177,6 +1177,8 @@ mod tests {
             active_profile: TargetProfile::UsbForensics,
             evidence_root: evidence,
             custody_dir: custody.clone(),
+            is_read_only_mount: true,
+            elevated_privileges: false,
         });
         let step2 = rb.parse_sys_hives();
         assert!(!step2.success);
