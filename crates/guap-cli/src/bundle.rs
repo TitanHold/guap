@@ -264,6 +264,14 @@ pub fn create_portable_bundle(
     )
 }
 
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+}
+
+fn is_regular_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+}
+
 /// Assemble a self-contained portable or Live-Boot-USB bundle for the requested [`TargetProfile`].
 pub fn create_portable_bundle_with_profile(
     catalog: &SuiteCatalog,
@@ -313,7 +321,7 @@ pub fn create_portable_bundle_with_profile(
         for base in ["guap", "guap-mcp", "guap-win32", "guap-iced"] {
             let fname = exe_name(base);
             let src = bdir.join(&fname);
-            if src.is_file() {
+            if is_regular_non_symlink_file(&src) {
                 let rel = PathBuf::from(&fname);
                 fs::copy(&src, out_dir.join(&rel))
                     .with_context(|| format!("failed copying {} into bundle", src.display()))?;
@@ -338,34 +346,33 @@ pub fn create_portable_bundle_with_profile(
             if let Some(script_str) = launch.prefix_args.first() {
                 let script_path = PathBuf::from(script_str);
                 if let Some(src_dir) = script_path.parent()
-                    && src_dir.is_dir()
+                    && is_regular_non_symlink_dir(src_dir)
                 {
                     let dst_suite_dir = out_dir.join("suites").join("mail2mail");
                     fs::create_dir_all(&dst_suite_dir)?;
-                    if let Ok(entries) = fs::read_dir(src_dir) {
-                        let mut py_files: Vec<PathBuf> = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                p.is_file()
-                                    && p.extension()
-                                        .and_then(|x| x.to_str())
-                                        .map(|x| x == "py")
-                                        .unwrap_or(false)
-                            })
-                            .collect();
-                        py_files.sort();
-                        for py in py_files {
-                            if let Some(name) = py.file_name() {
-                                let rel = PathBuf::from("suites").join("mail2mail").join(name);
-                                fs::copy(&py, out_dir.join(&rel))?;
-                                staged_rel_paths.push(rel);
-                            }
+                    let entries = fs::read_dir(src_dir)
+                        .with_context(|| format!("failed reading mail2mail source directory {}", src_dir.display()))?;
+                    let mut py_files: Vec<PathBuf> = Vec::new();
+                    for entry in entries {
+                        let entry = entry.with_context(|| {
+                            format!("failed iterating mail2mail source directory {}", src_dir.display())
+                        })?;
+                        let p = entry.path();
+                        if p.extension().is_some_and(|x| x == "py") && is_regular_non_symlink_file(&p) {
+                            py_files.push(p);
                         }
-                        copied_suite = true;
                     }
+                    py_files.sort();
+                    for py in py_files {
+                        if let Some(name) = py.file_name() {
+                            let rel = PathBuf::from("suites").join("mail2mail").join(name);
+                            fs::copy(&py, out_dir.join(&rel))?;
+                            staged_rel_paths.push(rel);
+                        }
+                    }
+                    copied_suite = true;
                 }
-            } else if launch.program.is_file()
+            } else if is_regular_non_symlink_file(&launch.program)
                 && let Some(fname) = launch.program.file_name()
             {
                 let dst_suite_dir = out_dir.join("suites").join("mail2mail");
@@ -376,7 +383,7 @@ pub fn create_portable_bundle_with_profile(
                 staged_rel_paths.push(rel);
                 copied_suite = true;
             }
-        } else if launch.program.is_file()
+        } else if is_regular_non_symlink_file(&launch.program)
             && let Some(fname) = launch.program.file_name()
         {
             let dst_suite_dir = out_dir.join("suites").join(&suite.suite_id);
@@ -401,7 +408,7 @@ pub fn create_portable_bundle_with_profile(
                 } else {
                     vec![root.join(spec.repo_dir).join("metadata.json")]
                 };
-                if let Some(meta_src) = candidates.into_iter().find(|p| p.is_file()) {
+                if let Some(meta_src) = candidates.into_iter().find(|p| is_regular_non_symlink_file(p)) {
                     let meta_rel = PathBuf::from("suites").join(&suite.suite_id).join("metadata.json");
                     fs::copy(&meta_src, out_dir.join(&meta_rel))?;
                     staged_rel_paths.push(meta_rel);
@@ -412,28 +419,33 @@ pub fn create_portable_bundle_with_profile(
 
     // 4. Optional offline `llama-server` (+ companion runtime DLLs) and GGUF drop-in
     if let Some(srv) = llama_server_bin {
-        if !srv.is_file() {
-            bail!("--llama-server file does not exist: {}", srv.display());
+        if !is_regular_non_symlink_file(srv) {
+            bail!(
+                "--llama-server must be an existing regular non-symlink file: {}",
+                srv.display()
+            );
         }
         let fname = exe_name("llama-server");
         let rel = PathBuf::from("llm").join(fname);
         fs::copy(srv, out_dir.join(&rel))?;
         staged_rel_paths.push(rel);
 
-        if let Some(srv_dir) = srv.parent()
-            && let Ok(entries) = fs::read_dir(srv_dir)
-        {
-            let mut libs: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| is_companion_llama_lib(n, include_cuda))
-                            .unwrap_or(false)
-                })
-                .collect();
+        if let Some(srv_dir) = srv.parent() {
+            let entries = fs::read_dir(srv_dir)
+                .with_context(|| format!("failed reading llama-server directory {}", srv_dir.display()))?;
+            let mut libs: Vec<PathBuf> = Vec::new();
+            for entry in entries {
+                let entry =
+                    entry.with_context(|| format!("failed iterating llama-server directory {}", srv_dir.display()))?;
+                let p = entry.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| is_companion_llama_lib(n, include_cuda))
+                    && is_regular_non_symlink_file(&p)
+                {
+                    libs.push(p);
+                }
+            }
             libs.sort();
             for lib in libs {
                 if let Some(name) = lib.file_name() {
@@ -447,8 +459,11 @@ pub fn create_portable_bundle_with_profile(
         stage_windows_vc_runtime_dlls(out_dir, &mut staged_rel_paths)?;
     }
     if let Some(gguf) = gguf_model {
-        if !gguf.is_file() {
-            bail!("--gguf file does not exist: {}", gguf.display());
+        if !is_regular_non_symlink_file(gguf) {
+            bail!(
+                "--gguf must be an existing regular non-symlink file: {}",
+                gguf.display()
+            );
         }
         let fname = gguf
             .file_name()

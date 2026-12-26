@@ -326,6 +326,8 @@ pub struct CatalogConfig {
     /// Optional root directory for per-suite persistent rollback snapshot storage
     /// (`--rollback-dir <root>/<suite_id>`, forwarded only on `ToolExecMode::ApprovedMutating`).
     pub rollback_dir: Option<PathBuf>,
+    /// Protected evidence roots forwarded via `--protected-root <PATH>` to downstream suite MCP servers.
+    pub protected_roots: Vec<PathBuf>,
 }
 
 impl Default for CatalogConfig {
@@ -337,6 +339,7 @@ impl Default for CatalogConfig {
             prefer_suite_offline_flag: false,
             prefer_release_binaries: cfg!(not(debug_assertions)),
             rollback_dir: None,
+            protected_roots: Vec::new(),
         }
     }
 }
@@ -350,6 +353,7 @@ impl CatalogConfig {
             prefer_suite_offline_flag: true,
             prefer_release_binaries: false,
             rollback_dir: None,
+            protected_roots: Vec::new(),
         }
     }
 }
@@ -473,13 +477,6 @@ fn detect_default_workspace_root() -> Option<PathBuf> {
             return Some(exe_dir.to_path_buf());
         }
         for ancestor in exe.ancestors().skip(1) {
-            if ancestor.join("guap-kit").is_dir() || ancestor.join("sys2rust").is_dir() {
-                return Some(ancestor.to_path_buf());
-            }
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        for ancestor in cwd.ancestors() {
             if ancestor.join("guap-kit").is_dir() || ancestor.join("sys2rust").is_dir() {
                 return Some(ancestor.to_path_buf());
             }
@@ -670,7 +667,14 @@ fn locate_suite_mcp_binary_with_target(
 
 fn find_on_path(file_name: &str) -> Option<PathBuf> {
     let path_os = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_os) {
+    find_in_path_os(&path_os, file_name)
+}
+
+fn find_in_path_os(path_os: &std::ffi::OsStr, file_name: &str) -> Option<PathBuf> {
+    for dir in env::split_paths(path_os) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(file_name);
         if candidate.is_file() {
             return Some(candidate);
@@ -1003,7 +1007,7 @@ fn build_downstream_extra_flags(
     prefer_suite_offline_flag: bool,
     exec_mode: ToolExecMode,
 ) -> Vec<String> {
-    build_downstream_extra_flags_with_rollback(suite, prefer_suite_offline_flag, exec_mode, None)
+    build_downstream_extra_flags_with_rollback(suite, prefer_suite_offline_flag, exec_mode, None, &[])
 }
 
 fn build_downstream_extra_flags_with_rollback(
@@ -1011,6 +1015,7 @@ fn build_downstream_extra_flags_with_rollback(
     prefer_suite_offline_flag: bool,
     exec_mode: ToolExecMode,
     rollback_root: Option<&Path>,
+    protected_roots: &[PathBuf],
 ) -> Vec<String> {
     let mut extra_flags: Vec<String> = Vec::new();
     if prefer_suite_offline_flag && suite.supports_offline_flag {
@@ -1026,6 +1031,12 @@ fn build_downstream_extra_flags_with_rollback(
             }
             ToolExecMode::ApprovedMutating => {
                 extra_flags.push("--allow-mutating".to_string());
+            }
+        }
+        for root in protected_roots {
+            if !root.as_os_str().is_empty() {
+                extra_flags.push("--protected-root".to_string());
+                extra_flags.push(root.to_string_lossy().into_owned());
             }
         }
     }

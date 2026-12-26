@@ -434,6 +434,7 @@ impl RouterEngine {
                 "Execution of 'guap_stage_fix' is disabled in UsbForensics mode.".to_string(),
             ));
         }
+        self.enforce_protected_roots_for_args(arguments)?;
         let preview = self
             .catalog
             .call_tool(tool_ref, arguments, ToolExecMode::DryRunPreview)?;
@@ -538,6 +539,17 @@ impl RouterEngine {
         };
 
         let decided_at = Utc::now().to_rfc3339();
+
+        // Defense-in-depth: re-check protected roots before executing approved mutating card.
+        if let Err(err) = self.enforce_protected_roots_for_args(&card.arguments) {
+            let reason = err.to_string();
+            let conn = self.lock_conn();
+            let _ = conn.execute(
+                "UPDATE approval_cards SET status = 'failed', execution_result_json = ?2, decided_at = ?3 WHERE card_id = ?1",
+                params![card_id, json!({ "error": reason }).to_string(), Utc::now().to_rfc3339()],
+            );
+            return Err(err);
+        }
 
         // C21: re-run the dry-run preview and refuse to execute if the target no longer
         // matches what the approver saw when the card was staged.
@@ -1514,6 +1526,21 @@ impl RouterEngine {
         Ok(())
     }
 
+    fn enforce_protected_roots_for_args(&self, args: &Value) -> Result<(), RouterError> {
+        if self.config.protected_roots.is_empty() {
+            return Ok(());
+        }
+        let mut paths = Vec::new();
+        collect_write_target_paths_recursive(args, &mut paths);
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let gate = guap_mcp::PolicyGate::new(PolicyMode::AllowMutating)
+            .with_protected_roots(self.config.protected_roots.clone());
+        gate.validate_write_paths(&paths)
+            .map_err(|e| RouterError::PolicyDenied(e.message))
+    }
+
     /// Build the 6-Meta-Tool MCP server registry (`PolicyMode::ReadOnlyOnly` safe by design:
     /// staging fixes creates pending Approval Cards without mutating the OS; under
     /// [`TargetProfile::UsbForensics`], forensic lock and protected evidence roots are enabled).
@@ -1522,7 +1549,9 @@ impl RouterEngine {
             McpServerRegistry::new_forensic_locked(router.config.protected_roots.clone())
                 .with_server_info("guap", env!("CARGO_PKG_VERSION"))
         } else {
-            McpServerRegistry::new(PolicyMode::ReadOnlyOnly).with_server_info("guap", env!("CARGO_PKG_VERSION"))
+            McpServerRegistry::new(PolicyMode::ReadOnlyOnly)
+                .with_protected_roots(router.config.protected_roots.clone())
+                .with_server_info("guap", env!("CARGO_PKG_VERSION"))
         };
         for tool in Self::meta_tools(router) {
             reg.register_action(tool);
@@ -1580,5 +1609,69 @@ impl RouterEngine {
         }));
         actions.push(Arc::new(RollbackCardGuiAction { router }));
         actions
+    }
+}
+
+fn collect_write_target_paths_recursive(value: &Value, out: &mut Vec<PathBuf>) {
+    const WRITE_KEYS: &[&str] = &[
+        "output",
+        "output_path",
+        "output_dir",
+        "output_manifest",
+        "output_csv",
+        "export_path",
+        "extract_dir",
+        "copy_out_dir",
+        "custody_dir",
+        "dest",
+        "destination",
+        "destination_dir",
+        "target_path",
+        "file_path",
+        "report_path",
+        "out",
+        "out_dir",
+        "targets",
+        "shortcut_path",
+        "shortcut_paths",
+        "lnk_path",
+        "root",
+        "mount_point",
+        "db_path",
+        "store_dir",
+        "checkpoint_file",
+        "timeline_output",
+        "log_path",
+        "save_job",
+        "path",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if WRITE_KEYS.contains(&k.as_str()) {
+                    match v {
+                        Value::String(s) if !s.trim().is_empty() => out.push(PathBuf::from(s.trim())),
+                        Value::Array(items) => {
+                            for item in items {
+                                if let Value::String(s) = item
+                                    && !s.trim().is_empty()
+                                {
+                                    out.push(PathBuf::from(s.trim()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    collect_write_target_paths_recursive(v, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_write_target_paths_recursive(item, out);
+            }
+        }
+        _ => {}
     }
 }

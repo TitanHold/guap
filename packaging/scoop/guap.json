@@ -21,7 +21,7 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/TitanHold/guap/releases/download/v$version/guap-x86_64-pc-windows-msvc.zip"
+        "url": "https://github.com/TitanHold/guap/releases/download/$version/guap-x86_64-pc-windows-msvc.zip"
       }
     }
   }

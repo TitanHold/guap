@@ -1447,6 +1447,7 @@ for line in sys.stdin:
         prefer_suite_offline_flag: false,
         prefer_release_binaries: false,
         rollback_dir: None,
+        protected_roots: Vec::new(),
     }));
     assert_eq!(
         cat.get_suite("mail2mail").expect("mail2mail suite").availability,
@@ -2259,4 +2260,36 @@ fn receipt_and_custody_manifest_files_use_0600_and_reject_symlinks() {
         .verify_card_execution_receipt(&executed)
         .expect_err("symlinked custody manifest must be rejected");
     assert!(matches!(err, RouterError::CustodyChainTampered(_)), "got {err:?}");
+}
+
+#[test]
+fn live_host_mcp_registry_enforces_protected_roots_and_stage_fix_denies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let evidence_root = tmp.path().join("evidence");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&evidence_root).unwrap();
+
+    let mut cfg = RouterConfig::ephemeral(state_dir);
+    cfg.target_profile = TargetProfile::LiveHost;
+    cfg.protected_roots = vec![evidence_root.clone()];
+
+    let cat = Arc::new(SuiteCatalog::discover(CatalogConfig::offline()));
+    let rb = Arc::new(RunbookEngine::new(Arc::clone(&cat)));
+    let router = Arc::new(RouterEngine::new(cfg, cat, rb).unwrap());
+    let reg = RouterEngine::build_mcp_registry(Arc::clone(&router));
+    let canon_ev = std::fs::canonicalize(&evidence_root).unwrap();
+    assert_eq!(
+        reg.policy_gate().protected_roots(),
+        std::slice::from_ref(&canon_ev)
+    );
+
+    let err = router
+        .stage_fix(
+            "robocopy2rust/robocopy2rust_run",
+            &json!({ "destination": evidence_root.join("out").display().to_string() }),
+            "protected root test",
+            "none",
+        )
+        .expect_err("stage_fix targeting protected root must be denied");
+    assert!(matches!(err, RouterError::PolicyDenied(_)), "got {err:?}");
 }

@@ -327,6 +327,7 @@ impl SuiteCatalog {
             self.config.prefer_suite_offline_flag,
             exec_mode,
             self.config.rollback_dir.as_deref(),
+            &self.config.protected_roots,
         );
 
         let payload_res = invoke_mcp_stdio_call(
@@ -446,6 +447,7 @@ impl SuiteCatalog {
             self.config.prefer_suite_offline_flag,
             exec_mode,
             self.config.rollback_dir.as_deref(),
+            &self.config.protected_roots,
         );
         let params = match exec_mode {
             ToolExecMode::DryRunPreview => json!({

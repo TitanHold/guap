@@ -15,6 +15,7 @@ description = "Loopback-enforced offline llama-server HTTP/1.1 client and 6-meta
 [dependencies]
 guap-router.workspace = true
 guap-mcp.workspace = true
+getrandom.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

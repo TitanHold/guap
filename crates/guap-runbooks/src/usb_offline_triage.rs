@@ -8,7 +8,7 @@ use guap_export::custody::{
     CustodyLeaf, CustodyManifest, EdgeCaseFlag, MountVerification, sha256_hex, sha512_hex, try_build_custody_manifest,
     write_custody_manifest_json,
 };
-use guap_table::path_guard::canonicalize_or_normalize;
+use guap_table::path_guard::{canonicalize_or_normalize, try_is_inside_root};
 use guap_table::target::{TargetContext, TargetProfile};
 use guap_volume::HostPlatform;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,108 @@ pub struct StepResult {
     pub step_name: &'static str,
     pub success: bool,
     pub logs: Vec<String>,
+}
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TRIAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn resolve_confined_evidence_path(evidence_root: &Path, rel_path: &Path, expect_dir: bool) -> Option<PathBuf> {
+    if rel_path.is_absolute() || evidence_root.as_os_str().is_empty() {
+        return None;
+    }
+    let root_meta = fs::symlink_metadata(evidence_root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return None;
+    }
+    let mut cur = evidence_root.to_path_buf();
+    for comp in rel_path.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let final_meta = fs::symlink_metadata(&cur).ok()?;
+    if final_meta.file_type().is_symlink() {
+        return None;
+    }
+    if expect_dir {
+        if !final_meta.file_type().is_dir() {
+            return None;
+        }
+    } else if !final_meta.file_type().is_file() {
+        return None;
+    }
+    if try_is_inside_root(&cur, evidence_root) != Ok(true) {
+        return None;
+    }
+    Some(cur)
+}
+
+fn write_file_atomic_no_symlink(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent_dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let pmeta = fs::symlink_metadata(parent_dir)?;
+    if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to write under symlink or non-directory '{}'",
+                parent_dir.display()
+            ),
+        ));
+    }
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && (existing.file_type().is_symlink() || !existing.file_type().is_file())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink or non-regular file '{}'", path.display()),
+        ));
+    }
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("summary.json");
+    let seq = TRIAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && (existing.file_type().is_symlink() || !existing.file_type().is_file())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink or non-regular file '{}'", path.display()),
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Runbook #7: Non-destructive Live-Boot-USB offline DFIR triage workflow.
@@ -222,16 +324,18 @@ impl UsbOfflineTriageRunbook {
     }
 
     fn parse_sys_hives_with_catalog(&mut self, catalog: Option<&SuiteCatalog>) -> StepResult {
-        let candidates = [
-            self.context.evidence_root.join("Windows/System32/config/SYSTEM"),
-            self.context.evidence_root.join("Windows/System32/config/system"),
-            self.context.evidence_root.join("windows/system32/config/SYSTEM"),
+        let rel_candidates = [
+            Path::new("Windows/System32/config/SYSTEM"),
+            Path::new("Windows/System32/config/system"),
+            Path::new("windows/system32/config/SYSTEM"),
         ];
-        let primary = &candidates[0];
+        let primary = self.context.evidence_root.join(rel_candidates[0]);
         let mut logs = vec![format!("Step 2: Inspecting hive at {}", primary.display())];
 
-        let found_system = candidates.iter().find(|p| p.is_file());
-        let Some(system_hive) = found_system else {
+        let found_system = rel_candidates
+            .iter()
+            .find_map(|rel| resolve_confined_evidence_path(&self.context.evidence_root, rel, false).map(|p| (*rel, p)));
+        let Some((system_rel, system_hive)) = found_system else {
             self.push_flag(EdgeCaseFlag::SystemHiveMissing);
             logs.push(
                 "ERROR: SYSTEM hive not found at any expected path (missing hive, non-Windows volume, \
@@ -245,18 +349,18 @@ impl UsbOfflineTriageRunbook {
             };
         };
 
-        let hive_size = fs::metadata(system_hive).map(|m| m.len()).unwrap_or(0);
+        let hive_size = fs::symlink_metadata(&system_hive).map(|m| m.len()).unwrap_or(0);
         logs.push(format!(
             "Located SYSTEM hive ({} bytes) at {}",
             hive_size,
             system_hive.display()
         ));
 
-        if let Some(config_dir) = system_hive.parent() {
+        if let Some(config_rel) = system_rel.parent() {
             for companion in ["SOFTWARE", "SAM", "SECURITY"] {
-                let p = config_dir.join(companion);
-                if p.is_file() {
-                    let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                let comp_rel = config_rel.join(companion);
+                if let Some(p) = resolve_confined_evidence_path(&self.context.evidence_root, &comp_rel, false) {
+                    let sz = fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
                     logs.push(format!("Located {companion} hive ({sz} bytes)"));
                 }
             }
@@ -283,27 +387,29 @@ impl UsbOfflineTriageRunbook {
     fn audit_event_logs_with_catalog(&mut self, catalog: Option<&SuiteCatalog>) -> StepResult {
         let mut logs = vec!["Step 3: Auditing Event Logs & Hiberfil state...".to_string()];
 
-        let hiber_candidates = [
-            self.context.evidence_root.join("hiberfil.sys"),
-            self.context.evidence_root.join("HIBERFIL.SYS"),
-        ];
-        if hiber_candidates.iter().any(|p| p.is_file()) {
+        let hiber_candidates = [Path::new("hiberfil.sys"), Path::new("HIBERFIL.SYS")];
+        if hiber_candidates
+            .iter()
+            .any(|rel| resolve_confined_evidence_path(&self.context.evidence_root, rel, false).is_some())
+        {
             self.push_flag(EdgeCaseFlag::HibernationActive);
             logs.push("NOTICE: Active hibernation file detected. Dirty bit check advised.".to_string());
         }
 
-        let evtx_dir = self.context.evidence_root.join("Windows/System32/winevt/Logs");
-        let evtx_count = if evtx_dir.is_dir() {
-            fs::read_dir(&evtx_dir)
+        let evtx_rel = Path::new("Windows/System32/winevt/Logs");
+        let evtx_dir_opt = resolve_confined_evidence_path(&self.context.evidence_root, evtx_rel, true);
+        let evtx_dir_display = self.context.evidence_root.join(evtx_rel);
+        let evtx_count = if let Some(ref evtx_dir) = evtx_dir_opt {
+            fs::read_dir(evtx_dir)
                 .into_iter()
                 .flatten()
                 .flatten()
                 .filter(|entry| {
-                    entry
-                        .path()
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("evtx"))
+                    let p = entry.path();
+                    fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                        && p.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("evtx"))
                 })
                 .count()
         } else {
@@ -311,11 +417,12 @@ impl UsbOfflineTriageRunbook {
         };
         logs.push(format!(
             "Discovered {evtx_count} offline .evtx log file(s) under {}",
-            evtx_dir.display()
+            evtx_dir_display.display()
         ));
 
         let mut success = true;
         if evtx_count > 0
+            && let Some(ref evtx_dir) = evtx_dir_opt
             && let Some(cat) = catalog
         {
             let args = json!({ "source_path": evtx_dir.to_string_lossy() });
@@ -339,21 +446,22 @@ impl UsbOfflineTriageRunbook {
         let mut artifacts_found = 0usize;
 
         let mut success = true;
-        let users_dir = self.context.evidence_root.join("Users");
-        if users_dir.is_dir()
+        let users_rel = Path::new("Users");
+        if let Some(users_dir) = resolve_confined_evidence_path(&self.context.evidence_root, users_rel, true)
             && let Ok(entries) = fs::read_dir(&users_dir)
         {
             for user in entries.flatten() {
-                let u_path = user.path();
-                if !u_path.is_dir() {
+                let user_name = user.file_name();
+                let u_rel = users_rel.join(&user_name);
+                if resolve_confined_evidence_path(&self.context.evidence_root, &u_rel, true).is_none() {
                     continue;
                 }
-                let browser_dbs = [
-                    u_path.join("AppData/Local/Google/Chrome/User Data/Default/History"),
-                    u_path.join("AppData/Local/Microsoft/Edge/User Data/Default/History"),
+                let browser_rels = [
+                    u_rel.join("AppData/Local/Google/Chrome/User Data/Default/History"),
+                    u_rel.join("AppData/Local/Microsoft/Edge/User Data/Default/History"),
                 ];
-                for db in browser_dbs {
-                    if db.is_file() {
+                for db_rel in browser_rels {
+                    if let Some(db) = resolve_confined_evidence_path(&self.context.evidence_root, &db_rel, false) {
                         artifacts_found += 1;
                         logs.push(format!("Indexed offline browser artifact: {}", db.display()));
                         if let Some(cat) = catalog {
@@ -417,7 +525,7 @@ impl UsbOfflineTriageRunbook {
                 )
             } else {
                 let summary_path = self.context.custody_dir.join("usb_offline_triage_summary.json");
-                match fs::write(&summary_path, &summary_payload) {
+                match write_file_atomic_no_symlink(&summary_path, &summary_payload) {
                     Ok(()) => (summary_path.display().to_string(), None),
                     Err(err) => (
                         format!("memory://runbooks/{USB_OFFLINE_TRIAGE_RUNBOOK_ID}"),
@@ -1049,5 +1157,35 @@ mod tests {
             &evidence_root,
             HostPlatform::Windows,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usb_triage_rejects_symlinked_evidence_and_custody_summary() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence = tmp.path().join("evidence");
+        let custody = tmp.path().join("custody");
+        let host_secret = tmp.path().join("host_secret");
+        fs::create_dir_all(evidence.join("Windows/System32/config")).unwrap();
+        fs::create_dir_all(&custody).unwrap();
+        fs::write(&host_secret, b"secret-host-data").unwrap();
+        symlink(&host_secret, evidence.join("Windows/System32/config/SYSTEM")).unwrap();
+
+        let mut rb = UsbOfflineTriageRunbook::new(TargetContext {
+            active_profile: TargetProfile::UsbForensics,
+            evidence_root: evidence,
+            custody_dir: custody.clone(),
+        });
+        let step2 = rb.parse_sys_hives();
+        assert!(!step2.success);
+        assert!(rb.detected_flags.contains(&EdgeCaseFlag::SystemHiveMissing));
+
+        let summary_link = custody.join("usb_offline_triage_summary.json");
+        symlink(&host_secret, &summary_link).unwrap();
+        let step5 = rb.generate_manifest();
+        assert!(!step5.success);
+        assert_eq!(fs::read(&host_secret).unwrap(), b"secret-host-data");
     }
 }
