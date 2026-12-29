@@ -99,7 +99,7 @@ Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu
 
 ### Operational Guardrails & Edge-Case Status Codes (Planned)
 
-- `VOLUME_ENCRYPTED`: BitLocker / LUKS / FileVault volume detected without unlock keys; halts partition processing without mounting.
+- `VOLUME_ENCRYPTED` *(planned)*: BitLocker / LUKS / FileVault volume detected without unlock keys; halts partition processing without mounting.
 - `HIBERNATION_ACTIVE`: Active `hiberfil.sys` or dirty hibernation state detected; restricts unsafe mounts to preserve filesystem integrity.
 - `LIVE_ONLY_SKIPPED`: Operation requires live kernel state (e.g., active ETW or live socket hooks) and is safely skipped in `usb-forensics` mode with a structured reason.
 
