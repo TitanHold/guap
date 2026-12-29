@@ -1,27 +1,9 @@
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 5
-    groups:
-      rustcrypto:
-        patterns:
-          - "sha1"
-          - "sha2"
-          - "md-5"
-          - "hmac"
-          - "pbkdf2"
-          - "aes"
-          - "aes-gcm"
-          - "cbc"
-          - "digest"
-      cargo-minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
-
+  # Cargo dependencies reference sibling workspace ../guap-kit via path dependencies,
+  # which Dependabot cannot clone (path_dependencies_not_reachable). Dependency
+  # advisories and updates are audited weekly by cargo-deny in .github/workflows/ci.yml
+  # and updated alongside guap-kit lockfile syncs.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

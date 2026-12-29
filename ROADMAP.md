@@ -58,7 +58,7 @@ Designed for active workstations and servers undergoing triage or authorized mai
 - **Offline AI Assistance:** Connects `guap-llm` exclusively to loopback addresses (`127.0.0.1`, `localhost`, `::1`) running a local `llama-server`.
 - **Graceful Degradation:** Falls back to unprivileged diagnostic checks when administrative elevation (UAC/root) is unavailable.
 
-### Live-Boot-USB Mode (`usb-forensics`, Planned)
+### Live-Boot-USB Mode (`usb-forensics`, Core Implemented; GUI Badges Planned)
 
 Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu`) to eliminate live OS modification, timestamp corruption, and file-locking conflicts:
 
@@ -109,7 +109,7 @@ Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu
 
 GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 domain suites**, verified by **`guap-kit`** (`6` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `396` checks, `56` R4 rules):
 
-| Suite | MCP Tools | Read-Only | Mutating | `live-host` Mode | `usb-forensics` Mode (Planned) | Policy Refusal (`usb-forensics`) |
+| Suite | MCP Tools | Read-Only | Mutating | `live-host` Mode | `usb-forensics` Mode (Core Implemented) | Policy Refusal (`usb-forensics`) |
 | --- | ---: | ---: | ---: | --- | --- | --- |
 | `forensics2rust` | 45 | 45 | 0 | Live EVTX / Registry / Prefetch | Offline Hive / Artifact Parsing | N/A (Read-Only) |
 | `fs2rust` | 32 | 24 | 8 | Active FS & Handle Inspection | `/mnt/evidence` Static Scans | `-32003` on Write |
@@ -144,7 +144,7 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 
 ---
 
-## 5. Phased Implementation Roadmap (Planned)
+## 5. Phased Implementation Roadmap (Core Implemented; GUI Badges Planned)
 
 ```text
 +-----------------------+     +-----------------------+     +-----------------------+

@@ -51,6 +51,6 @@ compress_artifacts = false
 
 [ui]
 win32_zero_gpu = true
-iced_renderer = "auto"
+iced_renderer = "tiny-skia"
 theme = "dark"
 refresh_rate_ms = 1000
