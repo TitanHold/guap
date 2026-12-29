@@ -464,6 +464,7 @@ fn build_stack(cli: &Cli) -> anyhow::Result<Arc<RouterEngine>> {
     if router_cfg.target_profile != TargetProfile::UsbForensics {
         cat_cfg.rollback_dir = Some(router_cfg.state_dir.join("rollback"));
     }
+    cat_cfg.protected_roots = router_cfg.protected_roots.clone();
 
     let catalog = Arc::new(SuiteCatalog::discover(cat_cfg));
     let runbooks = Arc::new(RunbookEngine::new(Arc::clone(&catalog)));
@@ -2104,6 +2105,30 @@ mod tests {
         manifest.metadata_merkle_root_sha256 = None;
         write_custody_manifest_atomic(&manifest, &manifest_path).unwrap();
         assert!(read_manifest_json(&manifest_path).is_err());
+    }
+
+    #[test]
+    fn build_stack_forwards_evidence_root_to_catalog_protected_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let evidence_root = tmp.path().join("evidence");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&evidence_root).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "guap",
+            "--offline",
+            "--evidence-root",
+            evidence_root.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "status",
+            "--json",
+        ])
+        .unwrap();
+
+        let router = build_stack(&cli).unwrap();
+        assert_eq!(router.config().protected_roots, vec![evidence_root.clone()]);
+        assert_eq!(router.catalog().config().protected_roots, vec![evidence_root]);
     }
 
     #[cfg(unix)]
