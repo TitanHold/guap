@@ -593,6 +593,17 @@ fn locate_suite_mcp_binary_with_target(
     prefer_release: bool,
     target_triple: Option<&str>,
 ) -> Option<McpLaunchSpec> {
+    let path_os = env::var_os("PATH");
+    locate_suite_mcp_binary_with_options(workspace_root, spec, prefer_release, target_triple, path_os.as_deref())
+}
+
+fn locate_suite_mcp_binary_with_options(
+    workspace_root: Option<&Path>,
+    spec: &SuiteSpec,
+    prefer_release: bool,
+    target_triple: Option<&str>,
+    path_os: Option<&std::ffi::OsStr>,
+) -> Option<McpLaunchSpec> {
     let bin_file = exe_filename(spec.mcp_bin);
     let prefix_args: Vec<String> = spec.mcp_prefix_args.iter().map(|s| (*s).to_string()).collect();
 
@@ -642,8 +653,10 @@ fn locate_suite_mcp_binary_with_target(
             if let Some(py_script) = spec.python_script_fallback {
                 let script_path = repo_path.join(py_script);
                 if script_path.is_file()
-                    && let Some(py_exe) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
-                        .or_else(|| find_on_path("python"))
+                    && let Some(py_exe) = path_os.and_then(|p| {
+                        find_in_path_os(p, if cfg!(windows) { "python.exe" } else { "python3" })
+                            .or_else(|| find_in_path_os(p, "python"))
+                    })
                 {
                     return Some(McpLaunchSpec {
                         program: py_exe,
@@ -652,10 +665,14 @@ fn locate_suite_mcp_binary_with_target(
                 }
             }
         }
+
+        // Explicit/discovered workspace_root must stay isolated and never fall back
+        // to unrelated binaries on PATH (such as a shared CARGO_TARGET_DIR).
+        return None;
     }
 
-    // 3. Installed binary on PATH
-    if let Some(path_bin) = find_on_path(&bin_file) {
+    // 3. Installed binary on PATH (only when no workspace_root is scoped)
+    if let Some(path_bin) = path_os.and_then(|p| find_in_path_os(p, &bin_file)) {
         return Some(McpLaunchSpec {
             program: path_bin,
             prefix_args,

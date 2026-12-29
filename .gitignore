@@ -4,3 +4,5 @@
 *.sqlite-shm
 *.sqlite-wal
 *.pdb
+__pycache__/
+*.pyc

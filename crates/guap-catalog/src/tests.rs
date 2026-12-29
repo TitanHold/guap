@@ -1426,3 +1426,28 @@ fn build_downstream_extra_flags_propagates_protected_roots() {
     );
     assert!(!ro_suite_flags.contains(&"--protected-root".to_string()));
 }
+
+#[test]
+fn explicit_workspace_root_never_leaks_to_host_path_binaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let path_bin_dir = tmp.path().join("host-path-bin");
+    fs::create_dir_all(ws.join("sys2rust")).unwrap();
+    fs::create_dir_all(&path_bin_dir).unwrap();
+
+    let spec = &KNOWN_SUITES[0]; // sys2rust
+    let bin_file = exe_filename(spec.mcp_bin);
+    let decoy = path_bin_dir.join(&bin_file);
+    fs::write(&decoy, b"host-path-decoy").unwrap();
+    let fake_path = env::join_paths([&path_bin_dir]).unwrap();
+
+    assert_eq!(
+        locate_suite_mcp_binary_with_options(Some(&ws), spec, false, None, Some(&fake_path)),
+        None,
+        "explicit workspace_root without a built binary must not leak to PATH"
+    );
+
+    let from_path = locate_suite_mcp_binary_with_options(None, spec, false, None, Some(&fake_path))
+        .expect("unscoped lookup (workspace_root = None) should still resolve PATH binaries");
+    assert_eq!(from_path.program, decoy);
+}
