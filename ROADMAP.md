@@ -58,7 +58,7 @@ Designed for active workstations and servers undergoing triage or authorized mai
 - **Offline AI Assistance:** Connects `guap-llm` exclusively to loopback addresses (`127.0.0.1`, `localhost`, `::1`) running a local `llama-server`.
 - **Graceful Degradation:** Falls back to unprivileged diagnostic checks when administrative elevation (UAC/root) is unavailable.
 
-### Live-Boot-USB Mode (`usb-forensics`, Core Implemented; GUI Badges Planned)
+### Live-Boot-USB Mode (`usb-forensics`, Core Implemented)
 
 Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu`) to eliminate live OS modification, timestamp corruption, and file-locking conflicts:
 
@@ -144,7 +144,7 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 
 ---
 
-## 5. Phased Implementation Roadmap (Core Implemented; GUI Badges Planned)
+## 5. Phased Implementation Roadmap (Implemented; `VOLUME_ENCRYPTED` Planned)
 
 ```text
 +-----------------------+     +-----------------------+     +-----------------------+
@@ -158,7 +158,7 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 - [x] Extend `metadata.json` schema across all 10 domain suites with `target_mode` (`live-host` | `offline-artifact` | `dual`), `offline_args`, `supported_os`, `requires_elevation_live`, and `unavailable_reason_offline`.
 - [x] Extend `guap-catalog` with `TargetMode` parsing and `tools_for_profile()` filtering (`live-host` vs. `usb-forensics`).
 - [x] Update `guap_find_tools` in `guap-router` to label `live-only` tools when running under `usb-forensics` mode.
-- [ ] Render mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced`.
+- [x] Render mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced` (`guap-kit`).
 
 ### Phase 2: `usb-forensics` Profile, Policy Locks & Custody Chaining
 - [x] Enforce `PolicyMode::ReadOnlyOnly` in `guap-mcp` and `guap-router` when `--profile usb-forensics` is active, returning JSON-RPC `-32003` for `guap_stage_fix`, `guap_manage_schedule`, and mutating suite actions.
@@ -171,7 +171,7 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 - [x] Implement edge-case status reporting (`SYSTEM_HIVE_MISSING`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`). Note: `SYSTEM_HIVE_MISSING` is raised when the SYSTEM hive is missing; no BitLocker/LUKS/FileVault detection (`VOLUME_ENCRYPTED`) exists yet.
 - [x] Make Runbook #7's hive, event log and browser steps call real parsers instead of file-existence checks.
 - [x] Extend `guap bundle create --profile usb-forensics` and `guap bundle verify` with `live-host.toml` / `usb-forensics.toml` profile layouts.
-- [ ] Update `guap-iced` and `guap-win32` to display active profile badges and `RO PASS` / `RW ALERT` mount indicators.
+- [x] Update `guap-iced` and `guap-win32` to display active profile badges and `RO PASS` / `RW ALERT` / `UNVERIFIED` mount indicators (wired via `guap-kit` `Win32CockpitWindow` and `IcedCockpitApp`).
 - [x] Add Tier-4 `guap-e2e` verification checks for catalog parity (`329` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
 
 ---
