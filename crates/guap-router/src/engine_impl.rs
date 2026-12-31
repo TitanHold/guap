@@ -1075,7 +1075,7 @@ impl RouterEngine {
             [],
             |r| r.get(0),
         )?;
-        Ok(n.max(0) as usize)
+        Ok(usize::try_from(n.max(0)).unwrap_or(usize::MAX))
     }
 
     /// Meta-Tool 6: `guap_manage_schedule`

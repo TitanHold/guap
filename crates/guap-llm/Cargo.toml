@@ -26,3 +26,6 @@ tracing.workspace = true
 guap-catalog.workspace = true
 guap-runbooks.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -302,7 +302,7 @@ fn http_request_with_auth(
         if remaining.is_zero() {
             break;
         }
-        let remaining_addrs = (addrs.len() - idx) as u32;
+        let remaining_addrs = u32::try_from(addrs.len() - idx).unwrap_or(u32::MAX);
         let per_try = if remaining_addrs > 1 {
             (remaining / remaining_addrs)
                 .max(Duration::from_millis(1))

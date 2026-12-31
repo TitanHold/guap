@@ -1629,7 +1629,9 @@ fn invoke_mcp_stdio_method(
             let _ = child.kill();
             let _ = child.wait();
             let _ = collect_stderr_snippet(stderr_handle);
-            Err(StdioCallError::Timeout(timeout.as_millis() as u64))
+            Err(StdioCallError::Timeout(
+                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            ))
         }
     }
 }
