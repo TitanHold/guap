@@ -32,9 +32,6 @@
       <Component Id="GuapMcpExe" Guid="2F7C4D5A-91B0-4F81-8C12-1044B8A5C002">
         <File Id="GuapMcpExeFile" Source="$(var.BinDir)\guap-mcp.exe" KeyPath="yes" />
       </Component>
-      <Component Id="GuapWin32Exe" Guid="2F7C4D5A-91B0-4F81-8C12-1044B8A5C003">
-        <File Id="GuapWin32ExeFile" Source="$(var.BinDir)\guap-win32.exe" KeyPath="yes" />
-      </Component>
       <Component Id="GuapIcedExe" Guid="2F7C4D5A-91B0-4F81-8C12-1044B8A5C004">
         <File Id="GuapIcedExeFile" Source="$(var.BinDir)\guap-iced.exe" KeyPath="yes" />
       </Component>
@@ -55,9 +52,9 @@
       <Component Id="ApplicationShortcut" Guid="2F7C4D5A-91B0-4F81-8C12-1044B8A5C006">
         <Shortcut
           Id="ApplicationStartMenuShortcut"
-          Name="GUAP Console (Win32)"
+          Name="GUAP Console"
           Description="Launch the GUAP Pure-Rust IT Administration Workstation"
-          Target="[INSTALLFOLDER]guap-win32.exe"
+          Target="[INSTALLFOLDER]guap-iced.exe"
           WorkingDirectory="INSTALLFOLDER" />
         <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
         <RegistryValue Root="HKLM" Key="Software\GUAP" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />

@@ -4,7 +4,7 @@ This directory stores ready-to-build and ready-to-submit distribution manifests 
 
 ## 1. Self-Contained `guap-portable` USB / Folder Bundle
 
-Assembles `guap.exe`, `guap-mcp.exe`, `guap-win32.exe`, `guap-iced.exe`, all discovered suite MCP binaries + `metadata.json`, optional offline `llama-server` + companion DLLs + `.gguf`, and a dual SHA-256/SHA-512 Merkle `portable-manifest.custody.json`:
+Assembles `guap.exe`, `guap-mcp.exe`, `guap-iced.exe`, all discovered suite MCP binaries + `metadata.json`, optional offline `llama-server` + companion DLLs + `.gguf`, and a dual SHA-256/SHA-512 Merkle `portable-manifest.custody.json`:
 
 ```powershell
 .\packaging\build-portable.ps1 -Release -BuildSuites `

@@ -1,5 +1,5 @@
 //! Flagship `SuiteWorkbenchHost` implementation bridging `SuiteCatalog`, `RunbookEngine`,
-//! and `RouterEngine` into the unified 5-zone Win32 and Iced cockpits.
+//! and `RouterEngine` into the unified 5-zone Iced cockpit.
 
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::{ApprovalCard, RouterEngine, RouterError};
 
-/// Flagship `SuiteWorkbenchHost` backing `guap-win32` and `guap-iced`.
+/// Flagship `SuiteWorkbenchHost` backing `guap-iced`.
 pub struct GuapFlagshipHost {
     catalog: Arc<SuiteCatalog>,
     runbooks: Arc<RunbookEngine>,

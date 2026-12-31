@@ -310,7 +310,7 @@ pub fn create_portable_bundle_with_profile(
     )?;
     staged_rel_paths.push(marker_rel);
 
-    // 2. Copy flagship `guap`, `guap-mcp`, `guap-win32`, `guap-iced` binaries when present
+    // 2. Copy flagship `guap`, `guap-mcp`, `guap-iced` binaries when present
     let resolved_bin_dir = match guap_bin_dir {
         Some(d) => Some(d.to_path_buf()),
         None => std::env::current_exe()
@@ -318,7 +318,7 @@ pub fn create_portable_bundle_with_profile(
             .and_then(|p| p.parent().map(Path::to_path_buf)),
     };
     if let Some(ref bdir) = resolved_bin_dir {
-        for base in ["guap", "guap-mcp", "guap-win32", "guap-iced"] {
+        for base in ["guap", "guap-mcp", "guap-iced"] {
             let fname = exe_name(base);
             let src = bdir.join(&fname);
             if is_regular_non_symlink_file(&src) {

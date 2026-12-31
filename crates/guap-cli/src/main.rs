@@ -212,7 +212,7 @@ pub enum BundleCommand {
         /// Destination portable bundle directory
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
-        /// Optional directory containing compiled guap/guap-mcp/guap-win32/guap-iced binaries
+        /// Optional directory containing compiled guap/guap-mcp/guap-iced binaries
         #[arg(long, value_name = "DIR")]
         bin_dir: Option<PathBuf>,
         /// Optional CPU/Vulkan llama-server binary to bundle into llm/
