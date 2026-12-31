@@ -905,7 +905,11 @@ impl ActionCommand for FindToolsMetaTool {
         let suite = args.get("suite").and_then(Value::as_str);
         let ro_only = args.get("read_only_only").and_then(Value::as_bool).unwrap_or(false);
         let available_only = args.get("available_only").and_then(Value::as_bool).unwrap_or(false);
-        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(5);
         Ok(router.find_tools_for_profile(
             query,
             domain,
@@ -967,7 +971,11 @@ impl ActionCommand for CallReadonlyMetaTool {
             return Ok(json!({ "dry_run": true, "qualified_id": resolved.qualified_id }));
         }
         let sub_args = args.get("arguments").unwrap_or(&Value::Null);
-        let max_rows = args.get("max_rows").and_then(Value::as_u64).unwrap_or(25) as usize;
+        let max_rows = args
+            .get("max_rows")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(25);
         router
             .call_readonly(tool, sub_args, max_rows, 12_000)
             .map_err(|e| match e {

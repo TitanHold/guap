@@ -21,6 +21,18 @@ authors = ["GUAP Contributors"]
 keywords = ["guap", "sysadmin", "forensics", "gui", "mcp"]
 categories = ["command-line-utilities", "gui", "development-tools"]
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+ptr_as_ptr = "deny"
+borrow_as_ptr = "deny"
+cast_possible_truncation = "warn"
+
 [workspace.dependencies]
 # Internal workspace crates
 guap-catalog = { path = "crates/guap-catalog" }

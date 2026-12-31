@@ -460,7 +460,7 @@ impl RunbookEngine {
             }
         }
 
-        let total_duration_ms = started.elapsed().as_millis() as u64;
+        let total_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let executed_at = Utc::now();
 
         // Compute deterministic Merkle custody receipt over the report digest
@@ -560,7 +560,7 @@ impl RunbookEngine {
         let started = Instant::now();
         let mut runbook = UsbOfflineTriageRunbook::new(context);
         let _ = runbook.execute_all_with_catalog(&self.catalog);
-        let total_duration_ms = started.elapsed().as_millis() as u64;
+        let total_duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let mut exported_report_path = None;
         let mut exported_manifest_path = None;
@@ -617,7 +617,7 @@ impl RunbookEngine {
                 resolved_tool: None,
                 status: "skipped_unavailable".to_string(),
                 row_count: 0,
-                duration_ms: t0.elapsed().as_millis() as u64,
+                duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                 highlights: Vec::new(),
                 note: Some(format!(
                     "Suite '{}' is not installed or has no matching read-only tool yet",
@@ -638,7 +638,7 @@ impl RunbookEngine {
                     resolved_tool: Some(outcome.qualified_id),
                     status: if outcome.simulated { "ok_offline" } else { "ok" }.to_string(),
                     row_count,
-                    duration_ms: t0.elapsed().as_millis() as u64,
+                    duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                     highlights,
                     note: None,
                 }
@@ -650,7 +650,7 @@ impl RunbookEngine {
                 resolved_tool: Some(tool_id),
                 status: "degraded".to_string(),
                 row_count: 0,
-                duration_ms: t0.elapsed().as_millis() as u64,
+                duration_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                 highlights: Vec::new(),
                 note: Some(truncate_str(&err.to_string(), 200)),
             },
@@ -715,7 +715,7 @@ fn compact_payload_highlights(payload: &Value, max_items: usize) -> (usize, Vec<
         let total = payload
             .get("total_rows")
             .and_then(Value::as_u64)
-            .map(|n| n as usize)
+            .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(rows.len());
         let sample: Vec<Value> = rows
             .iter()

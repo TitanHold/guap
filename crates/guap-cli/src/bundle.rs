@@ -920,7 +920,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         // Multi-chunk (> 64 KiB) GGUF file verifies streaming hashing end-to-end
         let gguf_path = tmp.path().join("chunked.gguf");
-        let gguf_data: Vec<u8> = (0..140_000usize).map(|i| (i % 251) as u8).collect();
+        let gguf_data: Vec<u8> = (0..140_000usize)
+            .map(|i| u8::try_from(i % 251).expect("mod 251 fits u8"))
+            .collect();
         fs::write(&gguf_path, &gguf_data).unwrap();
 
         let out_dir = tmp.path().join("bundle");

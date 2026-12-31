@@ -1187,7 +1187,7 @@ fn write_custody_manifest_atomic(manifest: &CustodyManifest, path: &Path) -> any
         let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
+            .map(|d| u64::try_from(d.as_nanos() & u128::from(u64::MAX)).unwrap_or(0))
             .unwrap_or(0);
         let nonce = nanos
             .wrapping_mul(6364136223846793005)
