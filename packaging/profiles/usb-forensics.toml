@@ -57,6 +57,5 @@ record_mount_table = true
 record_block_device_serials = true
 
 [ui]
-win32_zero_gpu = true
 iced_renderer = "tiny-skia"
 show_ro_mount_badge = true

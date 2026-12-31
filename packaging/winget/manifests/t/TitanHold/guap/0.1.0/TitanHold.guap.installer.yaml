@@ -7,8 +7,6 @@ NestedInstallerType: portable
 NestedInstallerFiles:
   - RelativeFilePath: guap.exe
     PortableCommandAlias: guap
-  - RelativeFilePath: guap-win32.exe
-    PortableCommandAlias: guap-win32
   - RelativeFilePath: guap-iced.exe
     PortableCommandAlias: guap-iced
   - RelativeFilePath: guap-mcp.exe

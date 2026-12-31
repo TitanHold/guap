@@ -9,7 +9,7 @@
 
 ## 1. Overview & Architectural Goals
 
-**GUAP** (*Generalized Utility & Administration Platform*) is a zero-daemon, single-machine, pure-Rust offline AI + IT/DFIR appliance. It federates **329 Model Context Protocol (MCP) tools** (`250` read-only + `79` policy-gated mutating) across **10 standalone domain suites**, paired with deterministic triage runbooks, a token-frugal 6-meta-tool (`~800`-token) lazy router, dry-run SQLite human Approval Cards, dual SHA-256 + SHA-512 Merkle chain-of-custody manifests, loopback-enforced local `llama-server` inference, and zero-GPU Win32 (`winsafe`) + cross-platform Iced (`0.14`) consoles.
+**GUAP** (*Generalized Utility & Administration Platform*) is a zero-daemon, single-machine, pure-Rust offline AI + IT/DFIR appliance. It federates **329 Model Context Protocol (MCP) tools** (`250` read-only + `79` policy-gated mutating) across **10 standalone domain suites**, paired with deterministic triage runbooks, a token-frugal 6-meta-tool (`~800`-token) lazy router, dry-run SQLite human Approval Cards, dual SHA-256 + SHA-512 Merkle chain-of-custody manifests, loopback-enforced local `llama-server` inference, and a cross-platform Iced (`0.14`, `tiny-skia`) desktop console.
 
 The roadmap extends GUAP to operate seamlessly across two deterministic operational profiles from a single unified codebase:
 
@@ -107,7 +107,7 @@ Designed for minimal Linux Live-Boot USB environments (`x86_64-unknown-linux-gnu
 
 ## 3. Cross-Suite Live-Host vs. Live-Boot-USB Capability Matrix
 
-GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 domain suites**, verified by **`guap-kit`** (`6` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `396` checks, `56` R4 rules):
+GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 domain suites**, verified by **`guap-kit`** (`5` crates) and **`guap-e2e`** (`4` crates, `79` fixtures, `385` checks, `56` R4 rules):
 
 | Suite | MCP Tools | Read-Only | Mutating | `live-host` Mode | `usb-forensics` Mode (Core Implemented) | Policy Refusal (`usb-forensics`) |
 | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -129,17 +129,16 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 
 ## 4. Ecosystem Crate Architecture
 
-### Flagship Appliance (`guap` — 7 Crates)
+### Flagship Appliance (`guap` — 6 Crates)
 - `guap-catalog`: Suite discovery, tool schema indexing, pre-spawn `validate_against_schema()` validation (`SuiteAvailability::Ready`), `target_mode` profile filtering, and `guap/rollback` dispatch (`rollback_tool()`).
 - `guap-runbooks`: Deterministic triage runbooks (6 live-host runbooks + Runbook #7 `usb_offline_triage`).
 - `guap-router`: Token-frugal 6-meta-tool (`< 4,800`-byte / `~800`-token) lazy MCP gateway (`guap_host_summary`, `guap_run_runbook`, `guap_find_tools` with `available_only`, `guap_call_readonly`, `guap_stage_fix`, `guap_manage_schedule`), policy enforcement, `rollback_card()` compensating rollback with `verify_custody_manifest_strict()`, and `GuapFlagshipHost` cockpit `Approve` / `1-Click Undo` (`RollbackCardGuiAction`).
 - `guap-llm`: `#![forbid(unsafe_code)]` loopback-only (`127.0.0.1` / `localhost` / `::1`) local `llama-server` client.
 - `guap-cli`: Unified `guap` CLI (`status`, `suites`, `tools`, `call`, `runbook`, `stage`, `approvals` including `rollback`, `job`, `custody`, `ask`, `mcp`, `bundle`) and `guap-mcp` binary.
-- `guap-win32`: Zero-GPU native Windows `SysListView32` console (`WinSafe`).
 - `guap-iced`: Cross-platform `iced 0.14` console with `tiny-skia` software rendering support.
 
-### Shared Infrastructure (`guap-kit` — 6 Crates) & Verification (`guap-e2e` — 4 Crates)
-- **`guap-kit`**: `guap-table`, `guap-export`, `guap-gui-win32`, `guap-gui-iced`, `guap-mcp`, `guap-volume`.
+### Shared Infrastructure (`guap-kit` — 5 Crates) & Verification (`guap-e2e` — 4 Crates)
+- **`guap-kit`**: `guap-table`, `guap-export`, `guap-gui-iced`, `guap-mcp`, `guap-volume`.
 - **`guap-e2e`**: `e2e-fixtures`, `e2e-tiers`, `e2e-r4`, `e2e-runner`.
 
 ---
@@ -158,7 +157,7 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 - [x] Extend `metadata.json` schema across all 10 domain suites with `target_mode` (`live-host` | `offline-artifact` | `dual`), `offline_args`, `supported_os`, `requires_elevation_live`, and `unavailable_reason_offline`.
 - [x] Extend `guap-catalog` with `TargetMode` parsing and `tools_for_profile()` filtering (`live-host` vs. `usb-forensics`).
 - [x] Update `guap_find_tools` in `guap-router` to label `live-only` tools when running under `usb-forensics` mode.
-- [x] Render mode-compatibility indicators in `guap-table`, `guap-gui-win32`, and `guap-gui-iced` (`guap-kit`).
+- [x] Render mode-compatibility indicators in `guap-table` and `guap-gui-iced` (`guap-kit`).
 
 ### Phase 2: `usb-forensics` Profile, Policy Locks & Custody Chaining
 - [x] Enforce `PolicyMode::ReadOnlyOnly` in `guap-mcp` and `guap-router` when `--profile usb-forensics` is active, returning JSON-RPC `-32003` for `guap_stage_fix`, `guap_manage_schedule`, and mutating suite actions.
@@ -171,7 +170,7 @@ GUAP federates **329 MCP tools** (`250` read-only + `79` mutating) across **10 d
 - [x] Implement edge-case status reporting (`SYSTEM_HIVE_MISSING`, `HIBERNATION_ACTIVE`, `LIVE_ONLY_SKIPPED`). Note: `SYSTEM_HIVE_MISSING` is raised when the SYSTEM hive is missing; no BitLocker/LUKS/FileVault detection (`VOLUME_ENCRYPTED`) exists yet.
 - [x] Make Runbook #7's hive, event log and browser steps call real parsers instead of file-existence checks.
 - [x] Extend `guap bundle create --profile usb-forensics` and `guap bundle verify` with `live-host.toml` / `usb-forensics.toml` profile layouts.
-- [x] Update `guap-iced` and `guap-win32` to display active profile badges and `RO PASS` / `RW ALERT` / `UNVERIFIED` mount indicators (wired via `guap-kit` `Win32CockpitWindow` and `IcedCockpitApp`).
+- [x] Update `guap-iced` to display active profile badges and `RO PASS` / `RW ALERT` / `UNVERIFIED` mount indicators (wired via `guap-kit` `IcedCockpitApp`).
 - [x] Add Tier-4 `guap-e2e` verification checks for catalog parity (`329` tools), `-32003` policy refusal, zero-write block-checksum integrity, and cross-OS R4 compliance.
 
 ---

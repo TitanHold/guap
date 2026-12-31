@@ -1585,7 +1585,7 @@ impl RouterEngine {
         Self::meta_tools_with(Some(router))
     }
 
-    /// `TableProvider` views for `guap-win32` and `guap-iced`.
+    /// `TableProvider` views for `guap-iced`.
     pub fn table_providers(router: Arc<Self>) -> Vec<Arc<dyn TableProvider>> {
         vec![
             Arc::new(ApprovalCardsTableProvider {
@@ -1598,7 +1598,7 @@ impl RouterEngine {
         ]
     }
 
-    /// Human operator `ActionCommand`s exposed inside `guap-win32` desktop UI.
+    /// Human operator `ActionCommand`s exposed inside `guap-iced` desktop UI.
     pub fn gui_operator_actions(router: Arc<Self>) -> Vec<Arc<dyn ActionCommand>> {
         let mut actions = Self::meta_tools(Arc::clone(&router));
         actions.push(Arc::new(ApproveCardGuiAction {

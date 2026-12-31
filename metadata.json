@@ -1,14 +1,13 @@
 {
   "name": "guap",
   "version": "0.1.0",
-  "description": "Flagship pure-Rust single-machine offline AI + human IT administration appliance federating all 10 GUAP domain suites (329 MCP tools) via 7 deterministic runbooks, a 6-meta-tool lazy MCP router, human Approval Cards, Merkle custody receipts, and dual Win32/Iced consoles.",
+  "description": "Flagship pure-Rust single-machine offline AI + human IT administration appliance federating all 10 GUAP domain suites (329 MCP tools) via 7 deterministic runbooks, a 6-meta-tool lazy MCP router, human Approval Cards, Merkle custody receipts, and a cross-platform Iced 0.14 console.",
   "repository": "https://github.com/TitanHold/guap",
   "homepage": "https://guap.ca/guap/",
   "license": "Apache-2.0",
   "mcp_tools_count": 6,
   "binaries": [
     "guap",
-    "guap-win32",
     "guap-iced",
     "guap-mcp"
   ],
@@ -19,7 +18,7 @@
     "6-meta-tool (~800-token) lazy MCP gateway eliminating 329-schema context bloat",
     "Tiered Autonomy Policy Engine: read-only tools run freely; mutating fixes require dry_run preview + SQLite Approval Card + human sign-off",
     "Offline localhost llama-server OpenAI-compatible tool-calling agent loop (zero external API keys)",
-    "Dual zero-GPU Win32 (WinSafe) and cross-platform Iced 0.14 desktop consoles"
+    "Cross-platform zero-GPU Iced 0.14 (tiny-skia) desktop console"
   ],
   "tools": [
     {

@@ -448,7 +448,7 @@ impl RunbookEngine {
             findings.push(self.run_step(step));
         }
 
-        // Update cached findings table for Win32 / Iced inspection
+        // Update cached findings table for Iced inspection
         {
             let mut guard = self
                 .last_findings

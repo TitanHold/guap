@@ -12,7 +12,6 @@
   "bin": [
     "guap.exe",
     "guap-mcp.exe",
-    "guap-win32.exe",
     "guap-iced.exe"
   ],
   "checkver": {

@@ -128,7 +128,6 @@ jobs:
           $dir = "target/$pkgName"
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/guap.exe" "$dir/"
-          Copy-Item "target/${{ matrix.target }}/release/guap-win32.exe" "$dir/"
           Copy-Item "target/${{ matrix.target }}/release/guap-iced.exe" "$dir/"
           Copy-Item "target/${{ matrix.target }}/release/guap-mcp.exe" "$dir/"
           Copy-Item "README.md" "$dir/"
