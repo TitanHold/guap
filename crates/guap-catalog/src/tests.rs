@@ -262,6 +262,7 @@ fn dry_run_preview_never_injects_confirm_destructive() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "spawns python subprocess; verified natively")]
 fn stdio_subprocess_drains_large_stderr_without_deadlock() {
     #[cfg(unix)]
     {
@@ -654,6 +655,7 @@ fn ready_suite_validates_schema_before_spawning_and_preserves_32003_precedence()
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "spawns python subprocess; verified natively")]
 fn rollback_tool_enforces_tier_restorable_flag_and_offline_contracts() {
     let cat = SuiteCatalog::discover(CatalogConfig::offline());
     let restorable_snap = guap_mcp::RollbackSnapshot::new(
@@ -798,6 +800,7 @@ fn known_suites_offline_flag_parity_matches_binaries() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "spawns python subprocess; verified natively")]
 fn invoke_mcp_stdio_method_preserves_jsonrpc_error_codes_in_call_and_rollback() {
     let py = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
         .or_else(|| find_on_path("python3"))
@@ -1082,6 +1085,7 @@ fn conditional_write_args_return_policy_denied_before_schema_validation() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "spawns child executable; verified natively")]
 fn locate_suite_mcp_binary_supports_target_triple_subdirectories_and_guap_target_env() {
     let target = "x86_64-unknown-linux-gnu";
     if let Ok(ws_str) = env::var("GUAP_TEST_TARGET_WS") {
@@ -1161,6 +1165,7 @@ fn known_suites_expected_tools_hint_matches_329_total() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "spawns python subprocess; verified natively")]
 fn rollback_dir_forwarded_only_on_approved_mutating_call_and_rollback() {
     let tmp = tempfile::tempdir().unwrap();
     let rb_root = tmp.path().join("rollback_root");
@@ -1358,6 +1363,7 @@ for line in sys.stdin:
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "spawns python subprocess; verified natively")]
 fn probe_command_succeeds_with_timeout_kills_hanging_child() {
     let Some(py) = find_on_path(if cfg!(windows) { "python.exe" } else { "python3" })
         .or_else(|| find_on_path("python3"))
